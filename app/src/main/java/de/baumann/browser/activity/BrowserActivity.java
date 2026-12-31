@@ -658,20 +658,14 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         bottomAppBar = findViewById(R.id.bottomAppBar);
         bottomAppBar.setOnApplyWindowInsetsListener(null);
-
-        ShapeAppearanceModel shapeAppearanceModel = new ShapeAppearanceModel()
-                .toBuilder()
-                .setTopLeftCorner(CornerFamily.ROUNDED, TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP,24, getResources().getDisplayMetrics()))
-                .setTopRightCorner(CornerFamily.ROUNDED, TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP,24, getResources().getDisplayMetrics()))
-                .build();
-        MaterialShapeDrawable materialShapeDrawable = new MaterialShapeDrawable(shapeAppearanceModel);
-        materialShapeDrawable.setFillColor(ColorStateList.valueOf(Utils.getThemeColor(this,R.attr.colorPrimaryDark)));
-        bottomAppBar.setBackground(materialShapeDrawable);
+        bottomAppBar.setBackgroundResource(R.drawable.bg_bottom_bar);
+        bottomAppBar.setElevation(0f);
 
         badgeDrawable = BadgeDrawable.create(context);
         badgeDrawable.setBadgeGravity(BadgeDrawable.TOP_END);
         badgeDrawable.setNumber(BrowserContainer.size());
-        badgeDrawable.setBackgroundColor(Utils.getThemeColor(this,R.attr.colorPrimary));
+        badgeDrawable.setBackgroundColor(android.graphics.Color.parseColor("#EDEDED"));
+        badgeDrawable.setBadgeTextColor(android.graphics.Color.BLACK);
         BadgeUtils.attachBadgeDrawable(badgeDrawable, omniBox_tab);
 
         ImageButton omnibox_overflow = findViewById(R.id.omnibox_overflow);

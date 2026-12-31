@@ -6,37 +6,19 @@
     <title>SkyBrowser</title>
     <style>
         :root {
-            --bg-color: #f8fafc;
-            --surface-color: #ffffff;
-            --surface-hover: #f1f5f9;
-            --text-primary: #0f172a;
-            --text-secondary: #64748b;
-            --accent-primary: #2563eb;
-            --accent-gradient: linear-gradient(135deg, #2563eb 0%, #3b82f6 50%, #60a5fa 100%);
-            --border-color: #e2e8f0;
-            --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
-            --pill-bg: #eff6ff;
-            --pill-text: #1d4ed8;
-            --shield-bg: #ecfdf5;
-            --shield-text: #059669;
-        }
-
-        @media (prefers-color-scheme: dark) {
-            :root {
-                --bg-color: #0b0f19;
-                --surface-color: #151d2f;
-                --surface-hover: #1e293b;
-                --text-primary: #f8fafc;
-                --text-secondary: #94a3b8;
-                --accent-primary: #3b82f6;
-                --accent-gradient: linear-gradient(135deg, #3b82f6 0%, #60a5fa 50%, #93c5fd 100%);
-                --border-color: #1e293b;
-                --card-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-                --pill-bg: #1e293b;
-                --pill-text: #93c5fd;
-                --shield-bg: #064e3b;
-                --shield-text: #34d399;
-            }
+            --bg-void: #000000;
+            --bg-surface: #0a0a0a;
+            --bg-card: #111111;
+            --bg-hover: #1a1a1a;
+            --border: #242424;
+            --border-strong: #383838;
+            --text-primary: #ededed;
+            --text-secondary: #a1a1a1;
+            --text-muted: #666666;
+            --accent-blue: #0070f3;
+            --accent-green: #29bc9b;
+            --green-bg: rgba(41, 188, 155, 0.1);
+            --green-border: rgba(41, 188, 155, 0.28);
         }
 
         * {
@@ -47,398 +29,408 @@
         }
 
         body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-            background-color: var(--bg-color);
+            background-color: var(--bg-void);
+            background-image:
+                radial-gradient(circle at 50% -10%, rgba(255, 255, 255, 0.065), transparent 46%),
+                radial-gradient(#1f1f1f 1px, transparent 1px);
+            background-size: 100% 100%, 24px 24px;
             color: var(--text-primary);
+            font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
             min-height: 100vh;
             display: flex;
             flex-direction: column;
             align-items: center;
-            padding: 32px 16px 80px 16px;
+            padding: 36px 18px 48px;
         }
 
         .container {
             width: 100%;
-            max-width: 480px;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 24px;
+            max-width: 560px;
         }
 
-        /* Header & Logo */
+        /* Hero Brand */
         .header {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
             text-align: center;
-            margin-top: 16px;
-            gap: 8px;
+            margin-bottom: 28px;
         }
 
-        .logo-badge {
-            width: 64px;
-            height: 64px;
-            border-radius: 20px;
-            background: var(--accent-gradient);
-            display: flex;
+        .logo-mark {
+            width: 54px;
+            height: 54px;
+            border-radius: 14px;
+            background: var(--bg-surface);
+            border: 1px solid var(--border-strong);
+            display: inline-flex;
             align-items: center;
             justify-content: center;
-            box-shadow: 0 8px 20px rgba(37, 99, 235, 0.25);
-            margin-bottom: 4px;
+            margin-bottom: 16px;
+            box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.03), 0 18px 40px rgba(0, 0, 0, 0.65);
         }
 
-        .logo-badge svg {
-            width: 34px;
-            height: 34px;
-            fill: #ffffff;
+        .logo-mark svg {
+            width: 28px;
+            height: 28px;
+        }
+
+        .status-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 5px 11px;
+            border-radius: 999px;
+            background: var(--green-bg);
+            border: 1px solid var(--green-border);
+            color: var(--accent-green);
+            font-size: 11px;
+            font-weight: 500;
+            letter-spacing: 0.01em;
+            margin-bottom: 16px;
+        }
+
+        .status-dot {
+            width: 6px;
+            height: 6px;
+            border-radius: 50%;
+            background: var(--accent-green);
+            box-shadow: 0 0 8px var(--accent-green);
         }
 
         .title {
-            font-size: 26px;
-            font-weight: 800;
-            letter-spacing: -0.5px;
-            background: var(--accent-gradient);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
+            font-size: 32px;
+            font-weight: 700;
+            letter-spacing: -0.045em;
+            line-height: 1.08;
+            color: #ffffff;
+            margin-bottom: 8px;
         }
 
         .subtitle {
-            font-size: 13px;
+            font-size: 14px;
             color: var(--text-secondary);
-            font-weight: 500;
+            letter-spacing: -0.01em;
         }
 
-        /* Search Box */
+        /* Command Search Bar */
         .search-container {
-            width: 100%;
-            background: var(--surface-color);
-            border: 1px solid var(--border-color);
-            border-radius: 28px;
-            padding: 6px 8px 6px 18px;
             display: flex;
             align-items: center;
-            gap: 12px;
-            box-shadow: var(--card-shadow);
-            transition: all 0.2s ease;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 6px 6px 6px 14px;
+            margin-bottom: 28px;
+            transition: border-color 0.18s ease, box-shadow 0.18s ease;
         }
 
         .search-container:focus-within {
-            border-color: var(--accent-primary);
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+            border-color: var(--border-strong);
+            box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.06);
+        }
+
+        .search-icon {
+            width: 18px;
+            height: 18px;
+            margin-right: 10px;
+            color: var(--text-muted);
+            flex-shrink: 0;
         }
 
         .search-icon svg {
-            width: 20px;
-            height: 20px;
-            fill: var(--text-secondary);
-            display: block;
+            width: 100%;
+            height: 100%;
+            fill: currentColor;
         }
 
         .search-input {
             flex: 1;
+            background: transparent;
             border: none;
             outline: none;
-            background: transparent;
-            font-size: 15px;
             color: var(--text-primary);
-            font-weight: 500;
+            font-size: 14px;
+            padding: 9px 0;
+            min-width: 0;
         }
 
         .search-input::placeholder {
-            color: var(--text-secondary);
-            opacity: 0.8;
+            color: var(--text-muted);
         }
 
         .search-button {
-            background: var(--accent-primary);
+            background: #ededed;
+            color: #000000;
             border: none;
-            color: #ffffff;
-            border-radius: 20px;
-            padding: 10px 16px;
+            border-radius: 8px;
+            padding: 9px 16px;
             font-size: 13px;
             font-weight: 600;
+            letter-spacing: -0.01em;
             cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            transition: opacity 0.2s;
+            transition: opacity 0.15s ease, transform 0.12s ease;
         }
 
         .search-button:active {
             opacity: 0.85;
+            transform: scale(0.97);
         }
 
-        /* Privacy Shield Badge */
-        .shield-banner {
-            width: 100%;
-            background: var(--shield-bg);
-            border: 1px solid rgba(5, 150, 105, 0.2);
-            border-radius: 16px;
-            padding: 10px 14px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .shield-banner svg {
-            width: 20px;
-            height: 20px;
-            fill: var(--shield-text);
-            flex-shrink: 0;
-        }
-
-        .shield-text {
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--shield-text);
-            line-height: 1.3;
-        }
-
-        /* Quick Dials / Top Sites */
+        /* Section header */
         .section-header {
-            width: 100%;
             display: flex;
-            justify-content: space-between;
             align-items: center;
-            padding: 0 4px;
+            justify-content: space-between;
+            margin-bottom: 12px;
+            padding: 0 2px;
         }
 
         .section-title {
-            font-size: 13px;
-            font-weight: 700;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.08em;
             text-transform: uppercase;
-            letter-spacing: 0.5px;
-            color: var(--text-secondary);
+            color: var(--text-muted);
         }
 
+        /* Quick Launch Grid */
         .grid {
-            width: 100%;
             display: grid;
             grid-template-columns: repeat(4, 1fr);
-            gap: 16px 10px;
+            gap: 10px;
+            margin-bottom: 24px;
         }
 
         .dial-card {
             display: flex;
             flex-direction: column;
             align-items: center;
-            gap: 8px;
+            justify-content: center;
+            gap: 9px;
             text-decoration: none;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 15px 6px 13px;
             color: var(--text-primary);
-            transition: transform 0.15s ease;
+            transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
         }
 
         .dial-card:active {
-            transform: scale(0.94);
+            background: var(--bg-hover);
+            border-color: var(--border-strong);
+            transform: scale(0.97);
         }
 
         .dial-icon {
-            width: 52px;
-            height: 52px;
-            border-radius: 16px;
-            background: var(--surface-color);
-            border: 1px solid var(--border-color);
-            box-shadow: var(--card-shadow);
+            width: 34px;
+            height: 34px;
+            border-radius: 9px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
             display: flex;
             align-items: center;
             justify-content: center;
-            font-size: 20px;
-            font-weight: bold;
-            transition: all 0.2s ease;
-        }
-
-        .dial-icon svg {
-            width: 28px;
-            height: 28px;
-        }
-
-        .dial-label {
-            font-size: 12px;
-            font-weight: 600;
-            text-align: center;
-            max-width: 64px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+            font-weight: 700;
+            font-size: 13px;
             color: var(--text-primary);
         }
 
-        /* Protection Stats Cards */
+        .dial-icon svg {
+            width: 17px;
+            height: 17px;
+            fill: currentColor;
+        }
+
+        .dial-label {
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--text-secondary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 100%;
+        }
+
+        /* Info Card */
         .features-card {
-            width: 100%;
-            background: var(--surface-color);
-            border: 1px solid var(--border-color);
-            border-radius: 20px;
-            padding: 16px;
-            box-shadow: var(--card-shadow);
-            display: flex;
-            flex-direction: column;
-            gap: 12px;
+            background: var(--bg-surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            overflow: hidden;
         }
 
-        .feature-item {
+        .feature-row {
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             gap: 12px;
+            padding: 14px 16px;
+            border-bottom: 1px solid var(--border);
         }
 
-        .feature-icon-wrap {
-            width: 36px;
-            height: 36px;
-            border-radius: 10px;
-            background: var(--pill-bg);
+        .feature-badge {
+            width: 28px;
+            height: 28px;
+            border-radius: 7px;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
             display: flex;
             align-items: center;
             justify-content: center;
             flex-shrink: 0;
-        }
-
-        .feature-icon-wrap svg {
-            width: 18px;
-            height: 18px;
-            fill: var(--pill-text);
-        }
-
-        .feature-content {
-            display: flex;
-            flex-direction: column;
-        }
-
-        .feature-title {
-            font-size: 13px;
-            font-weight: 700;
             color: var(--text-primary);
         }
 
+        .feature-badge svg {
+            width: 15px;
+            height: 15px;
+            fill: currentColor;
+        }
+
+        .feature-title {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--text-primary);
+            margin-bottom: 2px;
+            letter-spacing: -0.01em;
+        }
+
         .feature-desc {
-            font-size: 11px;
+            display: block;
+            font-size: 12px;
+            line-height: 1.45;
             color: var(--text-secondary);
         }
 
         .help-link {
-            display: block;
-            text-align: center;
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--accent-primary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 12px 16px;
             text-decoration: none;
-            margin-top: 4px;
-            padding: 6px;
+            font-size: 12.5px;
+            font-weight: 500;
+            color: var(--text-primary);
+            transition: background 0.15s ease;
+        }
+
+        .help-link:active {
+            background: var(--bg-hover);
+        }
+
+        .help-arrow {
+            color: var(--text-muted);
+        }
+
+        .footer-note {
+            margin-top: 22px;
+            text-align: center;
+            font-size: 11px;
+            color: var(--text-muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         }
     </style>
 </head>
 <body>
     <div class="container">
-        <!-- Brand Header -->
         <div class="header">
-            <div class="logo-badge">
-                <svg viewBox="0 0 24 24">
-                    <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
+            <div class="logo-mark" aria-hidden="true">
+                <svg viewBox="0 0 64 64" fill="none">
+                    <path d="M32 10L54 50H42.5L32 30.5L21.5 50H10L32 10Z" fill="#FFFFFF"/>
+                    <path d="M32 36L39 50H25L32 36Z" fill="#0070F3"/>
+                    <path d="M51 8L52.6 12.4L57 14L52.6 15.6L51 20L49.4 15.6L45 14L49.4 12.4L51 8Z" fill="#FFFFFF"/>
                 </svg>
             </div>
+            <br>
+            <div class="status-badge">
+                <span class="status-dot"></span>
+                <span>Shields Active · Hybrid AI Ready</span>
+            </div>
             <h1 class="title">SkyBrowser</h1>
-            <p class="subtitle">AI Agent Browser · Fast, Ad-Free &amp; Privacy-Focused</p>
+            <p class="subtitle">Autonomous web browsing &amp; Shizuku device control.</p>
         </div>
 
-        <!-- Search Form -->
         <form class="search-container" id="searchForm" onsubmit="handleSearch(event)">
             <div class="search-icon">
                 <svg viewBox="0 0 24 24">
                     <path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
                 </svg>
             </div>
-            <input type="text" class="search-input" id="searchInput" placeholder="Search the web or type URL..." autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <input type="text" class="search-input" id="searchInput" placeholder="Search or enter URL..." autocomplete="off" autocapitalize="none" spellcheck="false" />
             <button type="submit" class="search-button">Go</button>
         </form>
 
-        <!-- Privacy Shield Indicator -->
-        <div class="shield-banner">
-            <svg viewBox="0 0 24 24">
-                <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/>
-            </svg>
-            <div class="shield-text">
-                Protection Active: AdBlock &amp; Cookie Shields Enabled
-            </div>
-        </div>
-
-        <!-- Quick Access Dials -->
         <div class="section-header">
-            <span class="section-title">Speed Dial</span>
+            <span class="section-title">Quick Launch</span>
         </div>
         <div class="grid">
-            <a href="https://duckduckgo.com" class="dial-card">
-                <div class="dial-icon" style="background:#DE5833;">
-                    <svg viewBox="0 0 24 24" fill="#ffffff">
-                        <circle cx="12" cy="12" r="10" />
-                    </svg>
-                </div>
-                <span class="dial-label">DuckDuckGo</span>
-            </a>
-            <a href="https://www.google.com" class="dial-card">
-                <div class="dial-icon" style="color:#4285F4;">G</div>
-                <span class="dial-label">Google</span>
-            </a>
-            <a href="https://en.wikipedia.org" class="dial-card">
-                <div class="dial-icon" style="color:#111111;">W</div>
-                <span class="dial-label">Wikipedia</span>
-            </a>
-            <a href="https://www.reddit.com" class="dial-card">
-                <div class="dial-icon" style="background:#FF4500; color:#fff;">R</div>
-                <span class="dial-label">Reddit</span>
-            </a>
-            <a href="https://www.youtube.com" class="dial-card">
-                <div class="dial-icon" style="color:#FF0000;">
-                    <svg viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M10 15l5.19-3L10 9v6m11.56-7.83c.13.47.22 1.1.28 1.9.07.8.1 1.49.1 2.09L22 12c0 2.19-.16 3.8-.44 4.83-.25.9-.83 1.48-1.73 1.73-.47.13-1.33.22-2.65.28-1.3.07-2.49.1-3.59.1L12 19c-4.19 0-6.8-.16-7.83-.44-.9-.25-1.48-.83-1.73-1.73-.13-.47-.22-1.1-.28-1.9-.07-.8-.1-1.49-.1-2.09L2 12c0-2.19.16-3.8.44-4.83.25-.9.83-1.48 1.73-1.73.47-.13 1.33-.22 2.65-.28 1.3-.07 2.49-.1 3.59-.1L12 5c4.19 0 6.8.16 7.83.44.9.25 1.48.83 1.73 1.73z"/>
-                    </svg>
-                </div>
-                <span class="dial-label">YouTube</span>
+            <a href="https://huggingface.co" class="dial-card">
+                <div class="dial-icon">HF</div>
+                <span class="dial-label">Hugging Face</span>
             </a>
             <a href="https://github.com" class="dial-card">
-                <div class="dial-icon" style="background:#24292e; color:#fff;">
-                    <svg viewBox="0 0 24 24" fill="#ffffff">
+                <div class="dial-icon">
+                    <svg viewBox="0 0 24 24">
                         <path d="M12 2A10 10 0 0 0 2 12c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.1-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0 0 12 2z"/>
                     </svg>
                 </div>
                 <span class="dial-label">GitHub</span>
             </a>
-            <a href="https://news.ycombinator.com" class="dial-card">
-                <div class="dial-icon" style="background:#ff6600; color:#fff;">Y</div>
-                <span class="dial-label">Hacker News</span>
+            <a href="https://duckduckgo.com" class="dial-card">
+                <div class="dial-icon">D</div>
+                <span class="dial-label">DuckDuckGo</span>
             </a>
-            <a href="https://www.bbc.com/news" class="dial-card">
-                <div class="dial-icon" style="background:#bb1919; color:#fff;">BBC</div>
-                <span class="dial-label">BBC News</span>
+            <a href="https://vercel.com" class="dial-card">
+                <div class="dial-icon">&#9650;</div>
+                <span class="dial-label">Vercel</span>
+            </a>
+            <a href="https://en.wikipedia.org" class="dial-card">
+                <div class="dial-icon">W</div>
+                <span class="dial-label">Wikipedia</span>
+            </a>
+            <a href="https://news.ycombinator.com" class="dial-card">
+                <div class="dial-icon">Y</div>
+                <span class="dial-label">HN</span>
+            </a>
+            <a href="https://www.youtube.com" class="dial-card">
+                <div class="dial-icon">&#9654;</div>
+                <span class="dial-label">YouTube</span>
+            </a>
+            <a href="https://www.reddit.com" class="dial-card">
+                <div class="dial-icon">R</div>
+                <span class="dial-label">Reddit</span>
             </a>
         </div>
 
-        <!-- Privacy & Features Overview -->
         <div class="features-card">
-            <div class="feature-item">
-                <div class="feature-icon-wrap">
+            <div class="feature-row">
+                <div class="feature-badge">
                     <svg viewBox="0 0 24 24">
-                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>
+                        <path d="M12 2L14.4 8.6L21 11L14.4 13.4L12 20L9.6 13.4L3 11L9.6 8.6L12 2Z"/>
                     </svg>
                 </div>
-                <div class="feature-content">
-                    <span class="feature-title">Native AdBlock &amp; Cookie Auto-Deny</span>
-                    <span class="feature-desc">Blocks ads, tracking scripts, and automatically dismisses annoying consent banners.</span>
+                <div>
+                    <span class="feature-title">Hybrid AI + Shizuku Agent</span>
+                    <span class="feature-desc">Tap the spark button in the omnibox to run autonomous DOM tasks with live cursor control and verified steps.</span>
                 </div>
             </div>
-            <div class="feature-item">
-                <div class="feature-icon-wrap">
+            <div class="feature-row">
+                <div class="feature-badge">
                     <svg viewBox="0 0 24 24">
-                        <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>
+                        <path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/>
                     </svg>
                 </div>
-                <div class="feature-content">
-                    <span class="feature-title">Fingerprint &amp; WebRTC Protection</span>
-                    <span class="feature-desc">Protects against device fingerprinting and prevents local IP leaks.</span>
+                <div>
+                    <span class="feature-title">AdBlock, Cookie &amp; Fingerprint Shields</span>
+                    <span class="feature-desc">Built-in content blocking, local-only approval gates, and redacted sensitive input handling.</span>
                 </div>
             </div>
-            <a href="file:///android_asset/help.html" class="help-link">View User Guide &amp; Features &#8594;</a>
+            <a href="file:///android_asset/help.html" class="help-link">
+                <span>View Guide &amp; Capabilities</span>
+                <span class="help-arrow">&rarr;</span>
+            </a>
         </div>
+
+        <div class="footer-note">skybrowser // geist-dark // webview + shizuku</div>
     </div>
 
     <script>

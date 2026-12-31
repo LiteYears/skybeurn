@@ -6,6 +6,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="@color/skyVoid"
     android:fitsSystemWindows="true"
     tools:ignore="ContentDescription">
 
@@ -13,6 +14,7 @@
         android:id="@+id/main_content"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
+        android:background="@color/skyVoid"
         android:layout_marginBottom="64dp" />
 
     <!-- Non-blocking Human-Like AI Cursor Overlay -->
@@ -30,11 +32,11 @@
     <LinearLayout
         android:id="@+id/sky_agent_live_pill"
         android:layout_width="wrap_content"
-        android:layout_height="40dp"
+        android:layout_height="38dp"
         android:layout_gravity="top|center_horizontal"
         android:layout_marginTop="12dp"
         android:background="@drawable/bg_sky_pill"
-        android:elevation="8dp"
+        android:elevation="10dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="12dp"
@@ -42,10 +44,10 @@
         android:visibility="gone">
 
         <ImageView
-            android:layout_width="16dp"
-            android:layout_height="16dp"
+            android:layout_width="15dp"
+            android:layout_height="15dp"
             android:src="@drawable/ic_sky_agent"
-            app:tint="@color/skyAccent"
+            app:tint="@color/skyTextPrimary"
             android:contentDescription="@null" />
 
         <TextView
@@ -58,27 +60,27 @@
             android:ellipsize="end"
             android:singleLine="true"
             android:text="SkyBrowser AI"
-            android:textColor="@android:color/white"
+            android:textColor="@color/skyTextPrimary"
             android:textSize="12sp"
             android:textStyle="bold" />
 
         <ImageButton
             android:id="@+id/sky_pill_pause"
-            android:layout_width="30dp"
-            android:layout_height="30dp"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/sky_agent_pause"
-            android:padding="6dp"
+            android:padding="5dp"
             android:src="@drawable/ic_pause"
-            app:tint="@android:color/white" />
+            app:tint="@color/skyTextPrimary" />
 
         <ImageButton
             android:id="@+id/sky_pill_stop"
-            android:layout_width="30dp"
-            android:layout_height="30dp"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/sky_agent_stop"
-            android:padding="6dp"
+            android:padding="5dp"
             android:src="@drawable/ic_sky_stop"
             app:tint="@color/skyError" />
     </LinearLayout>
@@ -88,6 +90,9 @@
         android:layout_width="match_parent"
         android:layout_height="64dp"
         android:layout_gravity="bottom"
+        android:background="@drawable/bg_bottom_bar"
+        app:backgroundTint="@color/skyVoid"
+        app:elevation="0dp"
         app:paddingBottomSystemWindowInsets="true"
         app:paddingLeftSystemWindowInsets="false"
         app:paddingRightSystemWindowInsets="false"
@@ -100,18 +105,18 @@
         <RelativeLayout
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp">
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp">
 
-            <!-- Linear Progress Indicator spanning the top of the toolbar -->
+            <!-- Razor-thin Vercel Loading Indicator -->
             <com.google.android.material.progressindicator.LinearProgressIndicator
                 android:id="@+id/main_progress_bar"
                 android:layout_width="match_parent"
-                android:layout_height="3dp"
+                android:layout_height="2dp"
                 android:layout_alignParentTop="true"
                 android:indeterminate="false"
                 android:max="100"
-                app:indicatorColor="@color/primaryColor"
+                app:indicatorColor="@color/skyAccentBlue"
                 app:trackColor="@android:color/transparent"
                 android:visibility="gone" />
 
@@ -221,7 +226,7 @@
                         android:padding="4dp"
                         android:scaleType="fitCenter"
                         android:src="@drawable/ic_sky_agent"
-                        app:tint="@color/skyAccent" />
+                        app:tint="@color/skyTextPrimary" />
 
                     <ImageButton
                         android:id="@+id/omnibox_desktop"

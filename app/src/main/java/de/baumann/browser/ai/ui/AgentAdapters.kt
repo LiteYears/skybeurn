@@ -38,7 +38,7 @@ class ChatMessageAdapter : RecyclerView.Adapter<ChatMessageAdapter.VH>() {
                 holder.root.gravity = Gravity.END
                 holder.role.text = "YOU"
                 holder.body.setBackgroundResource(R.drawable.bg_sky_bubble_user)
-                holder.body.setTextColor(ContextCompat.getColor(ctx, android.R.color.white))
+                holder.body.setTextColor(ContextCompat.getColor(ctx, R.color.skyVoid))
             }
             MessageRole.AGENT -> {
                 holder.root.gravity = Gravity.START

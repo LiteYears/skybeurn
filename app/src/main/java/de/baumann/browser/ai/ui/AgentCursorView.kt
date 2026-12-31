@@ -59,50 +59,50 @@ class AgentCursorView @JvmOverloads constructor(
 
     private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#0EA5E9")
-        setShadowLayer(8f * dp, 0f, 3f * dp, Color.parseColor("#880284C7"))
+        color = Color.parseColor("#0A0A0A")
+        setShadowLayer(10f * dp, 0f, 3f * dp, Color.parseColor("#990070F3"))
     }
     private val arrowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.2f * dp
+        strokeWidth = 2.0f * dp
         strokeJoin = Paint.Join.ROUND
         color = Color.WHITE
     }
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#330EA5E9")
+        color = Color.parseColor("#2A0070F3")
     }
     private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#0EA5E9")
+        color = Color.parseColor("#EDEDED")
     }
     private val rippleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3f * dp
-        color = Color.parseColor("#0EA5E9")
+        strokeWidth = 2.5f * dp
+        color = Color.parseColor("#0070F3")
     }
     private val rippleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#280EA5E9")
+        color = Color.parseColor("#240070F3")
     }
     private val focusRectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.2f * dp
-        color = Color.parseColor("#0EA5E9")
+        strokeWidth = 1.8f * dp
+        color = Color.parseColor("#0070F3")
     }
     private val focusFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#180EA5E9")
+        color = Color.parseColor("#140070F3")
     }
     private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#E60F172A")
-        setShadowLayer(6f * dp, 0f, 2f * dp, Color.parseColor("#55000000"))
+        color = Color.parseColor("#F20A0A0A")
+        setShadowLayer(8f * dp, 0f, 2f * dp, Color.parseColor("#88000000"))
     }
     private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1.2f * dp
-        color = Color.parseColor("#0EA5E9")
+        strokeWidth = 1.1f * dp
+        color = Color.parseColor("#333333")
     }
     private val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE

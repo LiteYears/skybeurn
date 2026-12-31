@@ -1,36 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="primaryColor">#2563EB</color>
-    <color name="primaryDarkColor">#0F172A</color>
-    <color name="secondaryColor">#3B82F6</color>
-    <color name="surfaceColorDay">#FFFFFF</color>
-    <color name="surfaceColorNight">#1E293B</color>
-    <color name="surfaceCard">#FFFFFF</color>
-    <color name="lightColor">#0F172A</color>
-    <color name="hintColor">#64748B</color>
-    <color name="secondaryContainerColor">#3B82F6</color>
-    <color name="capsuleBg">#F1F5F9</color>
-    <color name="capsuleBorder">#CBD5E1</color>
-    <color name="secureGreen">#10B981</color>
-    <color name="warningAmber">#F59E0B</color>
+    <!-- Core Vercel Geist Dark / Pure-Black Palette -->
+    <color name="primaryColor">#EDEDED</color>
+    <color name="primaryDarkColor">#000000</color>
+    <color name="secondaryColor">#0070F3</color>
+    <color name="surfaceColorDay">#000000</color>
+    <color name="surfaceColorNight">#000000</color>
+    <color name="surfaceCard">#0A0A0A</color>
+    <color name="lightColor">#EDEDED</color>
+    <color name="hintColor">#888888</color>
+    <color name="secondaryContainerColor">#1A1A1A</color>
+    <color name="capsuleBg">#111111</color>
+    <color name="capsuleBorder">#262626</color>
+    <color name="secureGreen">#29BC9B</color>
+    <color name="warningAmber">#F5A623</color>
 
-    <!-- SkyBrowser AI Agent Palette -->
-    <color name="skyAccent">#0EA5E9</color>
-    <color name="skyAccentDark">#0284C7</color>
-    <color name="skyAccentSoft">#E0F2FE</color>
-    <color name="skySurface">#F8FAFC</color>
-    <color name="skySurfaceElevated">#FFFFFF</color>
-    <color name="skySurfaceNight">#0F172A</color>
-    <color name="skySurfaceNightElevated">#1E293B</color>
-    <color name="skyBorder">#CBD5E1</color>
-    <color name="skyTextPrimary">#0F172A</color>
-    <color name="skyTextSecondary">#475569</color>
-    <color name="skySuccess">#10B981</color>
-    <color name="skySuccessBg">#ECFDF5</color>
-    <color name="skyWarning">#F59E0B</color>
-    <color name="skyWarningBg">#FFFBEB</color>
-    <color name="skyError">#EF4444</color>
-    <color name="skyErrorBg">#FEF2F2</color>
-    <color name="skyLogBg">#0B1220</color>
-    <color name="skyLogText">#E2E8F0</color>
+    <!-- SkyBrowser AI Agent — Geist Dark Tokens -->
+    <color name="skyAccent">#EDEDED</color>
+    <color name="skyAccentDark">#FFFFFF</color>
+    <color name="skyAccentBlue">#0070F3</color>
+    <color name="skyAccentSoft">#141414</color>
+    <color name="skyVoid">#000000</color>
+    <color name="skySurface">#0A0A0A</color>
+    <color name="skySurfaceElevated">#111111</color>
+    <color name="skySurfaceHover">#1A1A1A</color>
+    <color name="skySurfaceNight">#000000</color>
+    <color name="skySurfaceNightElevated">#0A0A0A</color>
+    <color name="skyBorder">#262626</color>
+    <color name="skyBorderStrong">#383838</color>
+    <color name="skyTextPrimary">#EDEDED</color>
+    <color name="skyTextSecondary">#A1A1A1</color>
+    <color name="skyTextMuted">#666666</color>
+    <color name="skySuccess">#29BC9B</color>
+    <color name="skySuccessBg">#061E19</color>
+    <color name="skyWarning">#F5A623</color>
+    <color name="skyWarningBg">#1D1405</color>
+    <color name="skyError">#FF4D4D</color>
+    <color name="skyErrorBg">#200909</color>
+    <color name="skyLogBg">#000000</color>
+    <color name="skyLogText">#C9C9C9</color>
 </resources>

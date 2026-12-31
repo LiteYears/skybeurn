@@ -159,7 +159,7 @@
                 android:layout_height="38dp"
                 android:backgroundTint="@color/skyWarning"
                 android:text="@string/sky_agent_approve"
-                android:textColor="@color/skyTextPrimary"
+                android:textColor="@color/skyVoid"
                 android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
@@ -238,9 +238,9 @@
         android:layout_height="42dp"
         android:background="@color/skySurface"
         app:tabBackground="@color/skySurface"
-        app:tabIndicatorColor="@color/skyAccent"
-        app:tabIndicatorHeight="3dp"
-        app:tabSelectedTextColor="@color/skyAccentDark"
+        app:tabIndicatorColor="@color/skyTextPrimary"
+        app:tabIndicatorHeight="2dp"
+        app:tabSelectedTextColor="@color/skyTextPrimary"
         app:tabTextColor="@color/skyTextSecondary"
         app:tabGravity="fill"
         app:tabMode="fixed" />
@@ -254,7 +254,8 @@
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:background="@color/skyVoid">
 
         <!-- Chat Panel -->
         <LinearLayout
@@ -269,7 +270,7 @@
                 android:layout_height="0dp"
                 android:layout_weight="1"
                 android:clipToPadding="false"
-                android:padding="10dp" />
+                android:padding="12dp" />
 
             <!-- Streaming live thought preview -->
             <TextView
@@ -279,10 +280,10 @@
                 android:layout_marginStart="12dp"
                 android:layout_marginEnd="12dp"
                 android:layout_marginBottom="4dp"
-                android:background="@color/skyAccentSoft"
-                android:padding="8dp"
+                android:background="@drawable/bg_card_modern"
+                android:padding="10dp"
                 android:fontFamily="monospace"
-                android:textColor="@color/skyAccentDark"
+                android:textColor="@color/skyTextSecondary"
                 android:textSize="11sp"
                 android:visibility="gone" />
 
@@ -307,11 +308,12 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="Inspect DOM"
-                        android:textColor="@color/skyAccentDark"
+                        android:textColor="@color/skyTextPrimary"
                         android:textSize="11sp"
-                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipBackgroundColor="@color/skySurfaceElevated"
                         app:chipStrokeColor="@color/skyBorder"
-                        app:chipStrokeWidth="1dp" />
+                        app:chipStrokeWidth="1dp"
+                        app:chipCornerRadius="8dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_summarize"
@@ -320,11 +322,12 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="Summarize page"
-                        android:textColor="@color/skyAccentDark"
+                        android:textColor="@color/skyTextPrimary"
                         android:textSize="11sp"
-                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipBackgroundColor="@color/skySurfaceElevated"
                         app:chipStrokeColor="@color/skyBorder"
-                        app:chipStrokeWidth="1dp" />
+                        app:chipStrokeWidth="1dp"
+                        app:chipCornerRadius="8dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_apps"
@@ -333,11 +336,12 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="List device apps"
-                        android:textColor="@color/skyAccentDark"
+                        android:textColor="@color/skyTextPrimary"
                         android:textSize="11sp"
-                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipBackgroundColor="@color/skySurfaceElevated"
                         app:chipStrokeColor="@color/skyBorder"
-                        app:chipStrokeWidth="1dp" />
+                        app:chipStrokeWidth="1dp"
+                        app:chipCornerRadius="8dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_device"
@@ -345,11 +349,12 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Device info"
-                        android:textColor="@color/skyAccentDark"
+                        android:textColor="@color/skyTextPrimary"
                         android:textSize="11sp"
-                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipBackgroundColor="@color/skySurfaceElevated"
                         app:chipStrokeColor="@color/skyBorder"
-                        app:chipStrokeWidth="1dp" />
+                        app:chipStrokeWidth="1dp"
+                        app:chipCornerRadius="8dp" />
                 </LinearLayout>
             </HorizontalScrollView>
 
@@ -362,7 +367,8 @@
                 android:paddingStart="12dp"
                 android:paddingEnd="12dp"
                 android:paddingTop="4dp"
-                android:paddingBottom="14dp">
+                android:paddingBottom="14dp"
+                android:background="@color/skySurface">
 
                 <EditText
                     android:id="@+id/agent_prompt_input"
@@ -380,7 +386,7 @@
                     android:paddingTop="10dp"
                     android:paddingBottom="10dp"
                     android:textColor="@color/skyTextPrimary"
-                    android:textColorHint="@color/skyTextSecondary"
+                    android:textColorHint="@color/skyTextMuted"
                     android:textSize="14sp" />
 
                 <ImageButton
@@ -390,9 +396,9 @@
                     android:layout_marginStart="8dp"
                     android:background="@drawable/bg_sky_bubble_user"
                     android:contentDescription="@string/sky_agent_send"
-                    android:padding="10dp"
+                    android:padding="11dp"
                     android:src="@drawable/ic_send"
-                    app:tint="@android:color/white" />
+                    app:tint="@color/skyVoid" />
             </LinearLayout>
         </LinearLayout>
 
