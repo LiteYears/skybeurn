@@ -41,8 +41,10 @@ android {
             signingConfig signingConfigs.debugConfig
         }
         release {
+            signingConfig signingConfigs.debugConfig
             minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.txt'
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.txt'
         }
     }
 

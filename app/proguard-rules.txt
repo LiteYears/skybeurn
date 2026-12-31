@@ -1,0 +1,56 @@
+# SkyBrowser R8 / ProGuard Rules
+
+# Preserve WebView JavaScript interfaces
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class de.baumann.browser.browser.JavaScriptInterface { *; }
+
+# Preserve source/line info for readable stack traces
+-keepattributes SourceFile,LineNumberTable
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+
+# Preserve Shizuku Binder API & Provider
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
+
+# Preserve Google ML Kit Text Recognition (on-device OCR)
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+
+# Preserve OkHttp / Okio / org.json
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**
+-dontwarn javax.annotation.**
+
+# Preserve SkyBrowser AI Agent runtime, models & custom views inflated from XML
+-keep class de.baumann.browser.ai.SkyBrowserApp { *; }
+-keep class de.baumann.browser.ai.runtime.AgentForegroundService { *; }
+-keep class de.baumann.browser.ai.ui.AgentCursorView { *; }
+-keep class de.baumann.browser.ai.model.** { *; }
+
+# Keep AndroidX / Material custom view constructors
+-keepclassmembers class * extends android.view.View {
+    public <init>(android.content.Context);
+    public <init>(android.content.Context, android.util.AttributeSet);
+    public <init>(android.content.Context, android.util.AttributeSet, int);
+}
+
+# Keep enum values for JSON checkpoint serialization
+-keepclassmembers enum de.baumann.browser.ai.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Suppress harmless warnings from legacy dependencies
+-dontwarn androidx.webkit.**
+-dontwarn net.lingala.zip4j.**
+-dontwarn org.woheller69.**
