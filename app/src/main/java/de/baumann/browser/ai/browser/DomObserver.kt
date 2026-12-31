@@ -3,6 +3,7 @@ package de.baumann.browser.ai.browser
 import android.webkit.WebView
 import de.baumann.browser.ai.model.DomElement
 import de.baumann.browser.ai.model.DomSnapshot
+import de.baumann.browser.ai.model.OffscreenLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -12,8 +13,9 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * Extracts a structured, sanitized DOM snapshot and assigns stable temporary
- * `data-sky-id` markers to visible interactive elements.
+ * Extracts a comprehensive, sanitized DOM snapshot and assigns stable temporary
+ * `data-sky-id` markers to interactive elements — including SVG/icon mobile menu
+ * buttons — plus key offscreen navigation links (e.g. /join, /login, /signup).
  *
  * Security:
  * - Never returns password, OTP, or credit card input values.
@@ -21,7 +23,7 @@ import kotlin.coroutines.resume
  */
 class DomObserver {
 
-    suspend fun observe(webView: WebView?, timeoutMs: Long = 3500L): DomSnapshot {
+    suspend fun observe(webView: WebView?, timeoutMs: Long = 4000L): DomSnapshot {
         if (webView == null) return DomSnapshot()
         val raw = withContext(Dispatchers.Main.immediate) {
             withTimeoutOrNull(timeoutMs) {
@@ -71,6 +73,20 @@ class DomObserver {
                     )
                 )
             }
+            val offArray = obj.optJSONArray("offscreenLinks") ?: JSONArray()
+            val offscreen = ArrayList<OffscreenLink>(offArray.length())
+            for (i in 0 until offArray.length()) {
+                val item = offArray.optJSONObject(i) ?: continue
+                val href = item.optString("href", "")
+                if (href.isBlank()) continue
+                offscreen.add(
+                    OffscreenLink(
+                        label = item.optString("label", href).take(60),
+                        href = href.take(140),
+                        tag = item.optString("tag", "a")
+                    )
+                )
+            }
             DomSnapshot(
                 url = obj.optString("url", ""),
                 title = obj.optString("title", ""),
@@ -80,7 +96,8 @@ class DomObserver {
                 viewportWidth = obj.optInt("viewportWidth", 0),
                 viewportHeight = obj.optInt("viewportHeight", 0),
                 visibleText = obj.optString("text", ""),
-                elements = elements
+                elements = elements,
+                offscreenLinks = offscreen
             )
         }.getOrDefault(DomSnapshot())
     }
@@ -102,21 +119,27 @@ class DomObserver {
     var vh = window.innerHeight || document.documentElement.clientHeight || 0;
     var sx = window.scrollX || window.pageXOffset || 0;
     var sy = window.scrollY || window.pageYOffset || 0;
-    var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+    var docH = Math.max(
+      document.body ? document.body.scrollHeight : 0,
+      document.documentElement ? document.documentElement.scrollHeight : 0
+    );
     var maxSy = Math.max(0, docH - vh);
 
-    // Clear previous markers
     var old = document.querySelectorAll('[data-sky-id]');
     for (var i = 0; i < old.length; i++) old[i].removeAttribute('data-sky-id');
 
-    function isVisible(el) {
+    function isRendered(el) {
       var rect = el.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) return false;
-      if (rect.bottom < 0 || rect.top > vh + 80 || rect.right < 0 || rect.left > vw + 40) return false;
       var style = window.getComputedStyle(el);
-      if (!style) return true;
-      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02)) {
+        return false;
+      }
       return true;
+    }
+
+    function isInViewport(rect) {
+      return rect.bottom >= -10 && rect.top <= vh + 120 && rect.right >= -10 && rect.left <= vw + 60;
     }
 
     function isSensitive(el) {
@@ -136,42 +159,98 @@ class DomObserver {
       return el.tagName.toLowerCase();
     }
 
+    function absoluteHref(el) {
+      var raw = el.getAttribute('href') || '';
+      if (!raw || raw.indexOf('javascript:') === 0 || raw === '#') return '';
+      try {
+        return new URL(raw, location.href).href.slice(0, 140);
+      } catch (e) {
+        return raw.slice(0, 140);
+      }
+    }
+
+    function describeLabel(el) {
+      var direct = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('data-testid') || '';
+      if (direct && direct.trim()) return direct.replace(/\s+/g, ' ').trim().slice(0, 80);
+      var img = el.querySelector && el.querySelector('img[alt]');
+      if (img && img.getAttribute('alt')) return img.getAttribute('alt').trim().slice(0, 60);
+      var svgTitle = el.querySelector && el.querySelector('svg title, svg[aria-label]');
+      if (svgTitle) {
+        var st = svgTitle.getAttribute('aria-label') || svgTitle.textContent || '';
+        if (st.trim()) return st.trim().slice(0, 60);
+      }
+      if (el.name) return String(el.name).slice(0, 50);
+      if (el.id) return String(el.id).slice(0, 50);
+      if (el.querySelector && el.querySelector('svg')) {
+        var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+        if (cls.indexOf('menu') >= 0 || cls.indexOf('nav') >= 0 || cls.indexOf('burger') >= 0) return 'menu-button';
+        if (cls.indexOf('search') >= 0) return 'search-button';
+        if (cls.indexOf('close') >= 0) return 'close-button';
+        return 'icon-button';
+      }
+      return '';
+    }
+
     var candidates = document.querySelectorAll(
-      'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [contenteditable="true"]'
+      'a[href], button, summary, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="textbox"], [role="searchbox"], [role="tab"], [contenteditable="true"], [onclick]'
     );
+
     var elements = [];
+    var offscreenLinks = [];
+    var seenOffHref = {};
+    var priorityRegex = /(join|sign.?up|signup|register|create.?account|log.?in|login|sign.?in|signin|account|search|menu|pricing|docs|models)/i;
     var nextId = 1;
-    for (var j = 0; j < candidates.length && elements.length < 80; j++) {
+
+    for (var j = 0; j < candidates.length; j++) {
       var el = candidates[j];
-      if (!isVisible(el)) continue;
-      var rect = el.getBoundingClientRect();
-      var sensitive = isSensitive(el);
-      el.setAttribute('data-sky-id', String(nextId));
       var tag = el.tagName.toLowerCase();
-      var label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+      var href = tag === 'a' ? absoluteHref(el) : '';
+      var label = describeLabel(el);
       var text = '';
+      var sensitive = isSensitive(el);
       if (tag === 'input' || tag === 'textarea') {
         text = sensitive ? '' : (el.value || '').slice(0, 60);
       } else {
         text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
       }
-      elements.push({
-        id: nextId,
-        tag: tag,
-        role: el.getAttribute('role') || '',
-        label: label.replace(/\s+/g, ' ').trim().slice(0, 80),
-        text: text,
-        href: (el.getAttribute('href') || '').slice(0, 120),
-        inputType: (el.getAttribute('type') || '').toLowerCase(),
-        selector: buildSelector(el),
-        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
-        sensitive: sensitive,
-        left: Math.round(rect.left),
-        top: Math.round(rect.top),
-        right: Math.round(rect.right),
-        bottom: Math.round(rect.bottom)
-      });
-      nextId++;
+
+      if (isRendered(el)) {
+        var rect = el.getBoundingClientRect();
+        if (isInViewport(rect) && elements.length < 85) {
+          el.setAttribute('data-sky-id', String(nextId));
+          elements.push({
+            id: nextId,
+            tag: tag,
+            role: el.getAttribute('role') || '',
+            label: label,
+            text: text,
+            href: href,
+            inputType: (el.getAttribute('type') || '').toLowerCase(),
+            selector: buildSelector(el),
+            disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+            sensitive: sensitive,
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+            right: Math.round(rect.right),
+            bottom: Math.round(rect.bottom)
+          });
+          nextId++;
+          continue;
+        }
+      }
+
+      // Collect high-value navigation/account links even if offscreen or inside collapsed mobile menus
+      if (href && !seenOffHref[href] && offscreenLinks.length < 30) {
+        var combined = (text + ' ' + label + ' ' + href);
+        if (priorityRegex.test(combined) || offscreenLinks.length < 10) {
+          seenOffHref[href] = true;
+          offscreenLinks.push({
+            label: (text || label || href).replace(/\s+/g, ' ').trim().slice(0, 60),
+            href: href,
+            tag: tag
+          });
+        }
+      }
     }
 
     var rawText = '';
@@ -188,10 +267,11 @@ class DomObserver {
       viewportWidth: Math.round(vw),
       viewportHeight: Math.round(vh),
       text: rawText,
-      elements: elements
+      elements: elements,
+      offscreenLinks: offscreenLinks
     });
   } catch (e) {
-    return JSON.stringify({ url: location.href || '', title: document.title || '', text: '', elements: [] });
+    return JSON.stringify({ url: location.href || '', title: document.title || '', text: '', elements: [], offscreenLinks: [] });
   }
 })();
 """

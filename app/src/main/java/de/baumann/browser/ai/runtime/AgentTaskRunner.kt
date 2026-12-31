@@ -70,6 +70,7 @@ class AgentTaskRunner(private val appContext: Context) {
     private val aiClient = AiProviderClient()
 
     private var tabBridge: BrowserTabBridge? = null
+    private var cursorController: de.baumann.browser.ai.ui.CursorController? = null
     private var router: HybridActionRouter? = null
     private var activeJob: Job? = null
     private var pausedFlag = false
@@ -116,7 +117,13 @@ class AgentTaskRunner(private val appContext: Context) {
 
     fun attachBrowserBridge(bridge: BrowserTabBridge) {
         tabBridge = bridge
-        val browserExecutor = BrowserAutomationEngine(bridge, domObserver, visionEngine)
+        val browserExecutor = BrowserAutomationEngine(
+            tabBridge = bridge,
+            domObserver = domObserver,
+            visionEngine = visionEngine,
+            cursorProvider = { cursorController },
+            isCursorEnabled = { _uiState.value.config.showLiveCursor }
+        )
         val deviceExecutor = ShizukuDeviceAgent(appContext, shizukuConnection)
         router = HybridActionRouter(shizukuConnection, browserExecutor, deviceExecutor)
         log("INFO", "Bridge", "Attached active BrowserTabBridge")
@@ -125,6 +132,17 @@ class AgentTaskRunner(private val appContext: Context) {
     fun detachBrowserBridge(bridge: BrowserTabBridge) {
         if (tabBridge === bridge) {
             tabBridge = null
+        }
+    }
+
+    fun attachCursorController(controller: de.baumann.browser.ai.ui.CursorController) {
+        cursorController = controller
+    }
+
+    fun detachCursorController(controller: de.baumann.browser.ai.ui.CursorController) {
+        if (cursorController === controller) {
+            controller.hide(immediately = true)
+            cursorController = null
         }
     }
 
@@ -187,6 +205,7 @@ class AgentTaskRunner(private val appContext: Context) {
 
     fun pauseTask() {
         pausedFlag = true
+        cursorController?.hide()
         val current = _uiState.value.task ?: return
         if (current.status.isActive) {
             val paused = current.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
@@ -209,6 +228,7 @@ class AgentTaskRunner(private val appContext: Context) {
     fun stopTask(reason: String = "Stopped by user.") {
         pausedFlag = false
         approvedActionOnce = null
+        cursorController?.hide(immediately = true)
         stopCurrentJobOnly()
         _uiState.update { it.copy(pendingApproval = null, streamingThought = "") }
         val current = _uiState.value.task
@@ -387,7 +407,29 @@ class AgentTaskRunner(private val appContext: Context) {
                             )?.dataUrl
                         } else null
 
+                        val loopWarning = detectLoopWarning(task.steps)
+                        if (isSevereScrollLoop(task.steps)) {
+                            val paused = task.copy(
+                                status = TaskStatus.PAUSED,
+                                lastError = "Paused to prevent repeating the same scroll loop.",
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            updateTask(paused)
+                            addMessage(
+                                ChatMessage(
+                                    role = MessageRole.SYSTEM,
+                                    text = "Paused automatically: repeated scroll loop detected without new progress. " +
+                                        "Try specifying the exact URL (e.g., https://huggingface.co/join) or tapping Resume after navigating."
+                                )
+                            )
+                            cursorController?.hide()
+                            log("WARN", "LoopGuard", "Paused task after repeated scroll oscillation")
+                            AgentForegroundService.hide(appContext)
+                            return@launch
+                        }
+
                         _uiState.update { it.copy(streamingThought = "") }
+                        cursorController?.setStatusLabel("Thinking…")
                         val turnResult = aiClient.planNextTurn(
                             config = config,
                             goal = task.goal,
@@ -396,6 +438,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             stepNumber = stepIndex,
                             shizukuStatus = getShizukuStatusLabel(),
                             screenshotDataUrl = screenshotUrl,
+                            loopWarning = loopWarning,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
@@ -411,6 +454,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             updateTask(failed)
                             addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Error: ${failed.lastError}"))
                             log("ERROR", "AI", "Planning failed: ${failed.lastError}")
+                            cursorController?.hide()
                             AgentForegroundService.hide(appContext)
                             return@launch
                         }
@@ -426,6 +470,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             updateTask(done)
                             addMessage(ChatMessage(role = MessageRole.AGENT, text = summary))
                             log("INFO", "Task", "Completed: $summary")
+                            cursorController?.hide()
                             AgentForegroundService.hide(appContext)
                             return@launch
                         }
@@ -637,7 +682,32 @@ class AgentTaskRunner(private val appContext: Context) {
         _uiState.update { it.copy(logs = (it.logs + entry).takeLast(250)) }
     }
 
+    internal fun detectLoopWarning(steps: List<AgentStep>): String? {
+        if (steps.size < 2) return null
+        val tail = steps.takeLast(4)
+        val allScrolls = tail.size >= 2 && tail.all { it.actionName == "SCROLL" }
+        if (allScrolls) {
+            return "You called SCROLL ${tail.size} times in a row without clicking or navigating! " +
+                "STOP scrolling. Instead: (1) check the [OFFSCREEN] navigation links and call `navigate` directly to a relevant href (e.g. /join, /signup, /login), " +
+                "(2) click a visible `menu-button` / `icon-button` to open the mobile menu, or (3) call `ask_user`."
+        }
+        val lastTwo = steps.takeLast(2)
+        if (lastTwo.size == 2 &&
+            lastTwo[0].actionName == lastTwo[1].actionName &&
+            lastTwo[0].arguments == lastTwo[1].arguments
+        ) {
+            return "You just repeated `${lastTwo[1].actionName}` with identical arguments. Try a different element, URL, or call `ask_user`."
+        }
+        return null
+    }
+
+    internal fun isSevereScrollLoop(steps: List<AgentStep>): Boolean {
+        if (steps.size < 6) return false
+        return steps.takeLast(6).all { it.actionName == "SCROLL" }
+    }
+
     fun release() {
+        cursorController?.hide(immediately = true)
         runCatching { shizukuConnection.unregister() }
         stopCurrentJobOnly()
     }

@@ -36,6 +36,8 @@ object AgentSettingsDialog {
         val deviceSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_device)
         val bgSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_background)
         val visionSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_vision)
+        val cursorSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_cursor)
+        val autoPeekSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_auto_peek)
         val testBtn: MaterialButton = view.findViewById(R.id.settings_btn_test)
         val testStatus: TextView = view.findViewById(R.id.settings_test_status)
         val shizukuInfo: TextView = view.findViewById(R.id.settings_shizuku_info)
@@ -59,6 +61,8 @@ object AgentSettingsDialog {
         deviceSwitch.isChecked = current.enableDeviceAgent
         bgSwitch.isChecked = current.enableBackgroundService
         visionSwitch.isChecked = current.enableVisionGrounding
+        cursorSwitch.isChecked = current.showLiveCursor
+        autoPeekSwitch.isChecked = current.autoPeekBrowser
 
         val stateSnapshot = runner.uiState.value
         val uidText = if (stateSnapshot.shizukuUid >= 0) "UID ${stateSnapshot.shizukuUid}" else "No Binder"
@@ -89,7 +93,9 @@ object AgentSettingsDialog {
                 maxRetriesPerStep = maxRetriesInput.text?.toString()?.toIntOrNull()?.coerceIn(0, 5) ?: 2,
                 enableDeviceAgent = deviceSwitch.isChecked,
                 enableBackgroundService = bgSwitch.isChecked,
-                enableVisionGrounding = visionSwitch.isChecked
+                enableVisionGrounding = visionSwitch.isChecked,
+                showLiveCursor = cursorSwitch.isChecked,
+                autoPeekBrowser = autoPeekSwitch.isChecked
             )
         }
 

@@ -1,11 +1,13 @@
 package de.baumann.browser.ai.browser
 
+import android.graphics.RectF
 import android.webkit.WebView
 import de.baumann.browser.ai.ActionArgumentValidator
 import de.baumann.browser.ai.ActionResult
 import de.baumann.browser.ai.AgentAction
 import de.baumann.browser.ai.BrowserActionExecutor
 import de.baumann.browser.ai.BrowserOperation
+import de.baumann.browser.ai.ui.CursorController
 import de.baumann.browser.ai.vision.VisionEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -13,33 +15,39 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
- * Executes typed, validated browser operations on the active WebView.
+ * Executes typed, validated browser operations on the active WebView while driving
+ * the human-like animated AI cursor across target elements and smooth scrolls.
  * All dynamic arguments are JSON-quoted before insertion into static JS templates.
  */
 class BrowserAutomationEngine(
     private val tabBridge: BrowserTabBridge,
     private val domObserver: DomObserver = DomObserver(),
-    private val visionEngine: VisionEngine = VisionEngine()
+    private val visionEngine: VisionEngine = VisionEngine(),
+    private val cursorProvider: () -> CursorController? = { null },
+    private val isCursorEnabled: () -> Boolean = { true }
 ) : BrowserActionExecutor {
 
     override suspend fun execute(action: AgentAction.Browser): ActionResult {
+        val cursor = if (isCursorEnabled()) cursorProvider() else null
         return when (action.operation) {
-            BrowserOperation.NAVIGATE -> navigate(action.arguments["url"].orEmpty())
-            BrowserOperation.READ_PAGE -> readPage()
+            BrowserOperation.NAVIGATE -> navigate(action.arguments["url"].orEmpty(), cursor)
+            BrowserOperation.READ_PAGE -> readPage(cursor)
             BrowserOperation.CLICK_ELEMENT -> clickElement(
                 elementId = action.arguments["elementId"]?.toIntOrNull(),
-                selector = action.arguments["selector"]
+                selector = action.arguments["selector"],
+                cursor = cursor
             )
             BrowserOperation.FILL_FIELD -> fillField(
                 elementId = action.arguments["elementId"]?.toIntOrNull(),
                 selector = action.arguments["selector"],
-                text = action.arguments["text"].orEmpty()
+                text = action.arguments["text"].orEmpty(),
+                cursor = cursor
             )
-            BrowserOperation.PRESS_ENTER -> pressEnter(action.arguments["elementId"]?.toIntOrNull())
-            BrowserOperation.SCROLL -> scroll(action.arguments["direction"] ?: "down")
-            BrowserOperation.GO_BACK -> historyAction(forward = false)
-            BrowserOperation.GO_FORWARD -> historyAction(forward = true)
-            BrowserOperation.RELOAD -> reload()
+            BrowserOperation.PRESS_ENTER -> pressEnter(action.arguments["elementId"]?.toIntOrNull(), cursor)
+            BrowserOperation.SCROLL -> scroll(action.arguments["direction"] ?: "down", cursor)
+            BrowserOperation.GO_BACK -> historyAction(forward = false, cursor = cursor)
+            BrowserOperation.GO_FORWARD -> historyAction(forward = true, cursor = cursor)
+            BrowserOperation.RELOAD -> reload(cursor)
             BrowserOperation.NEW_TAB -> newTab(action.arguments["url"])
             BrowserOperation.SWITCH_TAB -> switchTab(action.arguments["index"]?.toIntOrNull() ?: 0)
             BrowserOperation.CLOSE_TAB -> closeTab(action.arguments["index"]?.toIntOrNull())
@@ -49,14 +57,15 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun navigate(rawUrl: String): ActionResult {
+    private suspend fun navigate(rawUrl: String, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
         val target = ActionArgumentValidator.normalizeHttpUrl(rawUrl)
+        cursor?.moveToNormalized(0.5f, 0.25f, label = "Opening ${target.removePrefix("https://").removePrefix("http://").take(22)}")
         withContext(Dispatchers.Main.immediate) {
             webView.loadUrl(target)
         }
-        waitForPageSettle(webView, maxWaitMs = 5500L)
+        waitForPageSettle(webView, maxWaitMs = 6000L)
         val afterUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val afterTitle = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
         return ActionResult.Success(
@@ -65,12 +74,13 @@ class BrowserAutomationEngine(
         )
     }
 
-    private suspend fun readPage(): ActionResult {
+    private suspend fun readPage(cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        cursor?.moveToNormalized(0.5f, 0.35f, label = "Reading page…")
         val snap = domObserver.observe(webView)
         return ActionResult.Success(
-            summary = "Read page '${snap.title.ifBlank { snap.url }}' (${snap.elements.size} interactive elements)",
+            summary = "Read page '${snap.title.ifBlank { snap.url }}' (${snap.elements.size} visible, ${snap.offscreenLinks.size} nav links)",
             data = mapOf(
                 "url" to snap.url,
                 "title" to snap.title,
@@ -80,17 +90,54 @@ class BrowserAutomationEngine(
         )
     }
 
-    private suspend fun clickElement(elementId: Int?, selector: String?): ActionResult {
+    private suspend fun clickElement(
+        elementId: Int?,
+        selector: String?,
+        cursor: CursorController?
+    ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        val script = buildTargetScript(elementId, selector) + """
+
+        // Step 1: Scroll element into view and inspect its exact viewport coordinates
+        val locateScript = buildTargetScript(elementId, selector) + """
   if (!el) return JSON.stringify({ ok: false, reason: 'Element not found' });
   try {
-    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+    var rect = el.getBoundingClientRect();
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+    var label = (el.getAttribute('aria-label') || el.innerText || el.value || el.tagName || 'element').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return JSON.stringify({
+      ok: true,
+      label: label,
+      left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+      vw: vw, vh: vh
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, reason: String(e) });
+  }
+})();
+"""
+        val located = evalJson(webView, locateScript)
+        if (located?.optBoolean("ok") == true && cursor != null) {
+            // Let smooth scroll settle slightly and re-measure final coordinates
+            delay(220L)
+            val remeasured = evalJson(webView, buildMeasureScript(elementId, selector)) ?: located
+            val (nx, ny, bounds) = computeNormalizedCoords(webView, remeasured)
+            val lbl = remeasured.optString("label", located.optString("label", "element"))
+            cursor.clickAtNormalized(nx, ny, label = "Clicking $lbl", bounds = bounds)
+        }
+
+        // Step 2: Actually click the element
+        val clickScript = buildTargetScript(elementId, selector) + """
+  if (!el) return JSON.stringify({ ok: false, reason: 'Element not found' });
+  try {
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
     var label = (el.getAttribute('aria-label') || el.innerText || el.value || tag).replace(/\s+/g, ' ').trim().slice(0, 60);
     if (el.focus) el.focus();
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
     el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
     el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
     el.click();
     return JSON.stringify({ ok: true, label: label, tag: tag });
@@ -99,10 +146,10 @@ class BrowserAutomationEngine(
   }
 })();
 """
-        val res = evalJson(webView, script)
+        val res = evalJson(webView, clickScript)
         return if (res?.optBoolean("ok") == true) {
             delay(600L)
-            waitForPageSettle(webView, maxWaitMs = 2500L)
+            waitForPageSettle(webView, maxWaitMs = 2800L)
             val label = res.optString("label", "element")
             ActionResult.Success(
                 summary = "Clicked '$label'",
@@ -113,14 +160,26 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun fillField(elementId: Int?, selector: String?, text: String): ActionResult {
+    private suspend fun fillField(
+        elementId: Int?,
+        selector: String?,
+        text: String,
+        cursor: CursorController?
+    ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+
+        val located = evalJson(webView, buildMeasureScript(elementId, selector))
+        if (located?.optBoolean("ok") == true && cursor != null) {
+            val (nx, ny, bounds) = computeNormalizedCoords(webView, located)
+            cursor.clickAtNormalized(nx, ny, label = "Typing into ${located.optString("label", "field").take(18)}", bounds = bounds)
+        }
+
         val quotedText = JSONObject.quote(text)
         val script = buildTargetScript(elementId, selector) + """
   if (!el) return JSON.stringify({ ok: false, reason: 'Input field not found' });
   try {
-    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     var tag = (el.tagName || '').toLowerCase();
     var type = (el.getAttribute('type') || '').toLowerCase();
     var isSensitive = type === 'password' || ((el.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0);
@@ -162,9 +221,10 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun pressEnter(elementId: Int?): ActionResult {
+    private suspend fun pressEnter(elementId: Int?, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        cursor?.setStatusLabel("Pressing Enter…")
         val targetJs = if (elementId != null) {
             "var el = document.querySelector('[data-sky-id=\"$elementId\"]') || document.activeElement;"
         } else {
@@ -204,39 +264,45 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun scroll(direction: String): ActionResult {
+    private suspend fun scroll(direction: String, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
         val dir = direction.lowercase()
-        val script = """
+        val beforeScript = "Math.round(window.scrollY || window.pageYOffset || 0);"
+        val before = withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, beforeScript)?.toIntOrNull() ?: 0
+        }
+
+        val scrollJs = """
 (function() {
-  var before = Math.round(window.scrollY || window.pageYOffset || 0);
   var vh = window.innerHeight || 600;
   var dir = ${JSONObject.quote(dir)};
-  if (dir === 'top') window.scrollTo(0, 0);
-  else if (dir === 'bottom') window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
-  else if (dir === 'up') window.scrollBy(0, -Math.round(vh * 0.75));
-  else window.scrollBy(0, Math.round(vh * 0.75));
-  var after = Math.round(window.scrollY || window.pageYOffset || 0);
-  return JSON.stringify({ ok: true, before: before, after: after, direction: dir });
+  if (dir === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
+  else if (dir === 'bottom') window.scrollTo({ top: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight), behavior: 'smooth' });
+  else if (dir === 'up') window.scrollBy({ top: -Math.round(vh * 0.78), behavior: 'smooth' });
+  else window.scrollBy({ top: Math.round(vh * 0.78), behavior: 'smooth' });
+  return JSON.stringify({ ok: true });
 })();
 """
-        val res = evalJson(webView, script)
-        return if (res?.optBoolean("ok") == true) {
-            val before = res.optInt("before")
-            val after = res.optInt("after")
-            ActionResult.Success(
-                summary = "Scrolled $dir (y: $before -> $after)",
-                data = mapOf("direction" to dir, "beforeY" to before.toString(), "afterY" to after.toString())
-            )
-        } else {
-            ActionResult.Failed("Scroll failed")
+        withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, scrollJs)
         }
+        cursor?.playScroll(dir)
+        delay(350L)
+
+        val after = withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, beforeScript)?.toIntOrNull() ?: before
+        }
+        return ActionResult.Success(
+            summary = "Scrolled $dir (y: $before -> $after)",
+            data = mapOf("direction" to dir, "beforeY" to before.toString(), "afterY" to after.toString())
+        )
     }
 
-    private suspend fun historyAction(forward: Boolean): ActionResult {
+    private suspend fun historyAction(forward: Boolean, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        cursor?.moveToNormalized(if (forward) 0.75f else 0.25f, 0.85f, label = if (forward) "Going forward" else "Going back")
         val acted = withContext(Dispatchers.Main.immediate) {
             if (forward && webView.canGoForward()) {
                 webView.goForward(); true
@@ -256,9 +322,10 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun reload(): ActionResult {
+    private suspend fun reload(cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        cursor?.moveToNormalized(0.5f, 0.15f, label = "Reloading page…")
         withContext(Dispatchers.Main.immediate) { webView.reload() }
         waitForPageSettle(webView, 4000L)
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
@@ -355,7 +422,7 @@ class BrowserAutomationEngine(
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < maxWaitMs) {
             val progress = withContext(Dispatchers.Main.immediate) { webView.progress }
-            if (progress >= 100 && System.currentTimeMillis() - start >= 350L) {
+            if (progress >= 100 && System.currentTimeMillis() - start >= 450L) {
                 break
             }
             delay(200L)
@@ -375,5 +442,45 @@ class BrowserAutomationEngine(
   $findById
   $findBySelector
 """
+    }
+
+    private fun buildMeasureScript(elementId: Int?, selector: String?): String =
+        buildTargetScript(elementId, selector) + """
+  if (!el) return JSON.stringify({ ok: false });
+  var rect = el.getBoundingClientRect();
+  var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+  var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+  var label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || el.tagName || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+  return JSON.stringify({
+    ok: true,
+    label: label,
+    left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+    vw: vw, vh: vh
+  });
+})();
+"""
+
+    private fun computeNormalizedCoords(webView: WebView, obj: JSONObject): Triple<Float, Float, RectF?> {
+        val vw = obj.optDouble("vw", 1.0).toFloat().coerceAtLeast(1f)
+        val vh = obj.optDouble("vh", 1.0).toFloat().coerceAtLeast(1f)
+        val left = obj.optDouble("left", 0.0).toFloat()
+        val top = obj.optDouble("top", 0.0).toFloat()
+        val right = obj.optDouble("right", left + 40.0).toFloat()
+        val bottom = obj.optDouble("bottom", top + 40.0).toFloat()
+
+        val normX = (((left + right) / 2f) / vw).coerceIn(0.03f, 0.97f)
+        val normY = (((top + bottom) / 2f) / vh).coerceIn(0.03f, 0.97f)
+
+        val viewW = webView.width.toFloat()
+        val viewH = webView.height.toFloat()
+        val bounds = if (viewW > 0f && viewH > 0f) {
+            RectF(
+                (left / vw) * viewW,
+                (top / vh) * viewH,
+                (right / vw) * viewW,
+                (bottom / vh) * viewH
+            )
+        } else null
+        return Triple(normX, normY, bounds)
     }
 }

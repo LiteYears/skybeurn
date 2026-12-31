@@ -40,6 +40,7 @@ class AiProviderClient(
         stepNumber: Int,
         shizukuStatus: String,
         screenshotDataUrl: String? = null,
+        loopWarning: String? = null,
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -49,7 +50,8 @@ class AiProviderClient(
                 snapshot = snapshot,
                 recentSteps = recentSteps,
                 stepNumber = stepNumber,
-                maxSteps = config.maxSteps
+                maxSteps = config.maxSteps,
+                loopWarning = loopWarning
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)

@@ -132,6 +132,8 @@ import de.baumann.browser.ai.model.TabSummary;
 import de.baumann.browser.ai.runtime.AgentForegroundService;
 import de.baumann.browser.ai.runtime.AgentTaskRunner;
 import de.baumann.browser.ai.ui.AgentBottomSheetDialog;
+import de.baumann.browser.ai.ui.AgentCursorBridge;
+import de.baumann.browser.ai.ui.AgentCursorView;
 import de.baumann.browser.ai.ui.AgentOverlayBinder;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -144,6 +146,7 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
     private static final int REQUEST_POST_NOTIFICATIONS = 4202;
     private AgentTaskRunner skyAgentRunner;
     private AgentOverlayBinder skyOverlayBinder;
+    private AgentCursorBridge skyCursorBridge;
     // Menus
 
     private RecordAdapter adapter;
@@ -455,6 +458,9 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             skyOverlayBinder.stop();
         }
         if (skyAgentRunner != null) {
+            if (skyCursorBridge != null) {
+                skyAgentRunner.detachCursorController(skyCursorBridge);
+            }
             skyAgentRunner.detachBrowserBridge(this);
         }
         unregisterReceiver(downloadReceiver);
@@ -2169,6 +2175,11 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         if (getApplication() instanceof SkyBrowserApp) {
             skyAgentRunner = ((SkyBrowserApp) getApplication()).getAgentRunner();
             skyAgentRunner.attachBrowserBridge(this);
+            View cursorView = findViewById(R.id.sky_agent_cursor);
+            if (cursorView instanceof AgentCursorView) {
+                skyCursorBridge = new AgentCursorBridge((AgentCursorView) cursorView);
+                skyAgentRunner.attachCursorController(skyCursorBridge);
+            }
             View livePill = findViewById(R.id.sky_agent_live_pill);
             if (livePill != null) {
                 skyOverlayBinder = new AgentOverlayBinder(skyAgentRunner, livePill, () -> {

@@ -24,7 +24,9 @@ class AgentConfigStore(context: Context) {
             maxRetriesPerStep = prefs.getInt(KEY_MAX_RETRIES, 2).coerceIn(0, 5),
             enableDeviceAgent = prefs.getBoolean(KEY_ENABLE_DEVICE, true),
             enableBackgroundService = prefs.getBoolean(KEY_ENABLE_BACKGROUND, true),
-            enableVisionGrounding = prefs.getBoolean(KEY_ENABLE_VISION, false)
+            enableVisionGrounding = prefs.getBoolean(KEY_ENABLE_VISION, false),
+            showLiveCursor = prefs.getBoolean(KEY_SHOW_CURSOR, true),
+            autoPeekBrowser = prefs.getBoolean(KEY_AUTO_PEEK, true)
         )
     }
 
@@ -39,6 +41,8 @@ class AgentConfigStore(context: Context) {
             .putBoolean(KEY_ENABLE_DEVICE, config.enableDeviceAgent)
             .putBoolean(KEY_ENABLE_BACKGROUND, config.enableBackgroundService)
             .putBoolean(KEY_ENABLE_VISION, config.enableVisionGrounding)
+            .putBoolean(KEY_SHOW_CURSOR, config.showLiveCursor)
+            .putBoolean(KEY_AUTO_PEEK, config.autoPeekBrowser)
             .apply()
     }
 
@@ -53,5 +57,7 @@ class AgentConfigStore(context: Context) {
         private const val KEY_ENABLE_DEVICE = "enable_device"
         private const val KEY_ENABLE_BACKGROUND = "enable_background"
         private const val KEY_ENABLE_VISION = "enable_vision"
+        private const val KEY_SHOW_CURSOR = "show_live_cursor"
+        private const val KEY_AUTO_PEEK = "auto_peek_browser"
     }
 }

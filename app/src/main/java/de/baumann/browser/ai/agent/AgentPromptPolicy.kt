@@ -25,8 +25,10 @@ Rules:
 5. Never ask for or expose passwords, cookies, tokens, or payment numbers unless the user explicitly asked for that action.
 6. Device actions via Shizuku are currently ${if (deviceAgentEnabled) "ENABLED (status: $shizukuStatus)" else "DISABLED"}. Only call device tools if Shizuku is Ready and the user's goal genuinely needs Android device access.
 7. Changing system settings always triggers a local user approval dialog that you cannot bypass.
-8. When the user's goal is satisfied, call `complete_task` with a clear, concise English summary.
-9. If you need clarification, login help, or missing user info, call `ask_user` with a short English question.
+8. Anti-loop rule: NEVER repeat the exact same scroll direction back and forth (`scroll down` -> `scroll top` -> `scroll down`). If a target button is not visible, check `[OFFSCREEN]` navigation links and `navigate` directly to the link's `href`, OR click a mobile menu/icon button (`menu-button`).
+9. Account creation / login rule: when asked to create an account or sign in, navigate directly to the signup/login page, inspect the form, and call `ask_user` to request any personal details (email, username, password) or hand off CAPTCHA/verification — never invent fake credentials.
+10. When the user's goal is satisfied, call `complete_task` with a clear, concise English summary.
+11. If you need clarification, login help, or missing user info, call `ask_user` with a short English question.
 """.trimIndent()
 
     fun buildObservationPrompt(
@@ -34,12 +36,18 @@ Rules:
         snapshot: DomSnapshot,
         recentSteps: List<AgentStep>,
         stepNumber: Int,
-        maxSteps: Int
+        maxSteps: Int,
+        loopWarning: String? = null
     ): String {
         val sb = StringBuilder()
         sb.appendLine("USER GOAL: $goal")
         sb.appendLine("STEP: $stepNumber / $maxSteps")
         sb.appendLine()
+        if (!loopWarning.isNullOrBlank()) {
+            sb.appendLine("CRITICAL WARNING:")
+            sb.appendLine(loopWarning)
+            sb.appendLine()
+        }
         if (recentSteps.isNotEmpty()) {
             sb.appendLine("RECENT EXECUTION HISTORY:")
             recentSteps.takeLast(8).forEach { step ->

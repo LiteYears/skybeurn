@@ -124,13 +124,21 @@ class AgentBottomSheetDialog(
         val copyLogsBtn: MaterialButton = view.findViewById(R.id.agent_btn_copy_logs)
         val clearLogsBtn: MaterialButton = view.findViewById(R.id.agent_btn_clear_logs)
 
-        fun dispatchPrompt(raw: String) {
+        fun dispatchPrompt(raw: String, autoPeekAllowed: Boolean = true) {
             if (raw.isBlank()) return
-            if (runner.uiState.value.config.enableBackgroundService) {
+            val cfg = runner.uiState.value.config
+            if (cfg.enableBackgroundService) {
                 onRequestNotificationPermission()
             }
             promptInput.setText("")
             runner.startGoal(raw)
+            if (autoPeekAllowed && cfg.autoPeekBrowser && cfg.isConfigured) {
+                view.postDelayed({
+                    if (dialog?.isShowing == true && runner.uiState.value.status.isActive) {
+                        sheet.dismiss()
+                    }
+                }, 320L)
+            }
         }
 
         // Actions
@@ -161,7 +169,7 @@ class AgentBottomSheetDialog(
         }
 
         chipInspect.setOnClickListener { runner.inspectCurrentPage() }
-        chipSummarize.setOnClickListener { dispatchPrompt("Read this page and summarize its key points clearly.") }
+        chipSummarize.setOnClickListener { dispatchPrompt("Read this page and summarize its key points clearly.", autoPeekAllowed = false) }
         chipApps.setOnClickListener {
             runner.runDeviceCapabilityDirectly(de.baumann.browser.ai.DeviceCapability.LIST_LAUNCHABLE_APPS)
         }

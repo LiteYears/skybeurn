@@ -73,7 +73,9 @@ data class AgentConfig(
     val maxRetriesPerStep: Int = 2,
     val enableDeviceAgent: Boolean = true,
     val enableBackgroundService: Boolean = true,
-    val enableVisionGrounding: Boolean = false
+    val enableVisionGrounding: Boolean = false,
+    val showLiveCursor: Boolean = true,
+    val autoPeekBrowser: Boolean = true
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || preset == ProviderPreset.CUSTOM)
@@ -155,6 +157,12 @@ data class DomElement(
             ?: "<$tag>"
 }
 
+data class OffscreenLink(
+    val label: String,
+    val href: String,
+    val tag: String = "a"
+)
+
 data class DomSnapshot(
     val url: String = "",
     val title: String = "",
@@ -165,27 +173,44 @@ data class DomSnapshot(
     val viewportHeight: Int = 0,
     val visibleText: String = "",
     val elements: List<DomElement> = emptyList(),
+    val offscreenLinks: List<OffscreenLink> = emptyList(),
     val capturedAt: Long = System.currentTimeMillis()
 ) {
     val isBlank: Boolean
         get() = url.isBlank() || url == "about:blank"
 
-    fun toPromptSummary(maxTextChars: Int = 2800, maxElements: Int = 60): String {
+    val scrollPercent: Int
+        get() = if (maxScrollY <= 0) 100 else ((scrollY.toFloat() / maxScrollY.toFloat()) * 100f).toInt().coerceIn(0, 100)
+
+    fun toPromptSummary(maxTextChars: Int = 2800, maxElements: Int = 70): String {
         val sb = StringBuilder()
+        val scrollHint = when {
+            maxScrollY <= 20 -> "SINGLE-SCREEN (no vertical scroll)"
+            scrollY <= 10 -> "AT TOP (0%)"
+            scrollY >= maxScrollY - 10 -> "AT BOTTOM (100%)"
+            else -> "$scrollPercent%"
+        }
         sb.appendLine("URL: $url")
         sb.appendLine("Title: $title")
-        sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY (viewport=${viewportWidth}x${viewportHeight})")
+        sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY [$scrollHint] (viewport=${viewportWidth}x${viewportHeight})")
         if (elements.isNotEmpty()) {
-            sb.appendLine("Interactive elements (${minOf(elements.size, maxElements)} of ${elements.size}):")
+            sb.appendLine("Visible interactive elements (${minOf(elements.size, maxElements)} of ${elements.size}):")
             elements.take(maxElements).forEach { el ->
                 val sensitiveTag = if (el.isSensitive) " [SENSITIVE-REDACTED]" else ""
                 val disabledTag = if (el.disabled) " [DISABLED]" else ""
                 val typePart = if (el.inputType.isNotBlank()) " type=${el.inputType}" else ""
                 val rolePart = if (el.role.isNotBlank()) " role=${el.role}" else ""
-                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart>$disabledTag$sensitiveTag ${el.displayLabel}")
+                val hrefPart = if (el.href.isNotBlank() && el.tag == "a") " href=${el.href}" else ""
+                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$disabledTag$sensitiveTag ${el.displayLabel}")
             }
         } else {
-            sb.appendLine("Interactive elements: none detected in viewport")
+            sb.appendLine("Visible interactive elements: none detected in viewport")
+        }
+        if (offscreenLinks.isNotEmpty()) {
+            sb.appendLine("Key offscreen/navigation links (you can scroll OR navigate directly to href):")
+            offscreenLinks.take(25).forEach { link ->
+                sb.appendLine("  [OFFSCREEN] <${link.tag} href=${link.href}> ${link.label}")
+            }
         }
         val cleanText = visibleText.replace(Regex("\\s+"), " ").trim().take(maxTextChars)
         if (cleanText.isNotEmpty()) {

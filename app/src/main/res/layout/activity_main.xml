@@ -15,6 +15,17 @@
         android:layout_height="match_parent"
         android:layout_marginBottom="64dp" />
 
+    <!-- Non-blocking Human-Like AI Cursor Overlay -->
+    <de.baumann.browser.ai.ui.AgentCursorView
+        android:id="@+id/sky_agent_cursor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_marginBottom="64dp"
+        android:clickable="false"
+        android:focusable="false"
+        android:elevation="6dp"
+        android:importantForAccessibility="no" />
+
     <!-- Floating Live SkyBrowser AI Status Pill -->
     <LinearLayout
         android:id="@+id/sky_agent_live_pill"
