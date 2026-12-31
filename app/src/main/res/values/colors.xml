@@ -13,4 +13,24 @@
     <color name="capsuleBorder">#CBD5E1</color>
     <color name="secureGreen">#10B981</color>
     <color name="warningAmber">#F59E0B</color>
+
+    <!-- SkyBrowser AI Agent Palette -->
+    <color name="skyAccent">#0EA5E9</color>
+    <color name="skyAccentDark">#0284C7</color>
+    <color name="skyAccentSoft">#E0F2FE</color>
+    <color name="skySurface">#F8FAFC</color>
+    <color name="skySurfaceElevated">#FFFFFF</color>
+    <color name="skySurfaceNight">#0F172A</color>
+    <color name="skySurfaceNightElevated">#1E293B</color>
+    <color name="skyBorder">#CBD5E1</color>
+    <color name="skyTextPrimary">#0F172A</color>
+    <color name="skyTextSecondary">#475569</color>
+    <color name="skySuccess">#10B981</color>
+    <color name="skySuccessBg">#ECFDF5</color>
+    <color name="skyWarning">#F59E0B</color>
+    <color name="skyWarningBg">#FFFBEB</color>
+    <color name="skyError">#EF4444</color>
+    <color name="skyErrorBg">#FEF2F2</color>
+    <color name="skyLogBg">#0B1220</color>
+    <color name="skyLogText">#E2E8F0</color>
 </resources>

@@ -1,11 +1,12 @@
 package de.baumann.browser.ai
 
 import de.baumann.browser.ai.shizuku.ShizukuConnection
+import java.net.URI
 
 /**
  * Routes each planned action to the narrowest execution surface.
- * Device actions require a live, user-authorized Shizuku Binder and an
- * explicit confirmation when marked consequential.
+ * Device actions require a live, user-authorized Shizuku Binder, an allow-listed
+ * capability, validated arguments, and explicit local confirmation when marked consequential.
  */
 class HybridActionRouter(
     private val shizuku: ShizukuConnection,
@@ -17,15 +18,25 @@ class HybridActionRouter(
         userConfirmed: Boolean = false
     ): ActionResult {
         return when (action) {
-            is AgentAction.Browser -> browserExecutor.execute(action)
+            is AgentAction.Browser -> {
+                val validationError = ActionArgumentValidator.validateBrowser(action)
+                if (validationError != null) {
+                    ActionResult.Rejected(validationError)
+                } else {
+                    browserExecutor.execute(action)
+                }
+            }
             is AgentAction.Device -> {
+                val validationError = ActionArgumentValidator.validateDevice(action)
                 if (!action.requiresShizuku) {
                     ActionResult.Rejected("Device action is not marked for Shizuku routing")
                 } else if (!DeviceCapabilityPolicy.isAllowed(action.capability)) {
                     ActionResult.Rejected("Device capability is not allow-listed")
+                } else if (validationError != null) {
+                    ActionResult.Rejected(validationError)
                 } else if ((action.requiresUserConfirmation || DeviceCapabilityPolicy.requiresConfirmation(action.capability)) && !userConfirmed) {
                     ActionResult.NeedsUserConfirmation
-                } else if (!shizuku.hasGrantedAccess()) {
+                } else if (DeviceCapabilityPolicy.requiresShizukuBinder(action.capability) && !shizuku.hasGrantedAccess()) {
                     ActionResult.NeedsShizukuPermission
                 } else {
                     deviceExecutor.execute(action)
@@ -54,10 +65,17 @@ enum class BrowserOperation {
     READ_PAGE,
     CLICK_ELEMENT,
     FILL_FIELD,
+    PRESS_ENTER,
     SCROLL,
+    GO_BACK,
+    GO_FORWARD,
+    RELOAD,
+    NEW_TAB,
     SWITCH_TAB,
     CLOSE_TAB,
-    CAPTURE_SCREENSHOT
+    LIST_TABS,
+    CAPTURE_SCREENSHOT,
+    WAIT_FOR_IDLE
 }
 
 enum class DeviceCapability {
@@ -65,11 +83,15 @@ enum class DeviceCapability {
     GET_PACKAGE_DETAILS,
     OPEN_INSTALLED_APP,
     READ_DEVICE_SETTINGS,
+    GET_DEVICE_INFO,
     CHANGE_APPROVED_SETTING
 }
 
 sealed interface ActionResult {
-    data class Success(val summary: String) : ActionResult
+    data class Success(
+        val summary: String,
+        val data: Map<String, String> = emptyMap()
+    ) : ActionResult
     data class Failed(val reason: String) : ActionResult
     data class Rejected(val reason: String) : ActionResult
     data object NeedsShizukuPermission : ActionResult
@@ -90,7 +112,26 @@ object DeviceCapabilityPolicy {
         DeviceCapability.GET_PACKAGE_DETAILS,
         DeviceCapability.OPEN_INSTALLED_APP,
         DeviceCapability.READ_DEVICE_SETTINGS,
+        DeviceCapability.GET_DEVICE_INFO,
         DeviceCapability.CHANGE_APPROVED_SETTING
+    )
+
+    val readableSettingsAllowList = setOf(
+        "screen_brightness",
+        "screen_off_timeout",
+        "font_scale",
+        "accelerometer_rotation",
+        "stay_on_while_plugged_in",
+        "animator_duration_scale",
+        "airplane_mode_on",
+        "wifi_on"
+    )
+
+    val writableSettingsAllowList = setOf(
+        "screen_brightness",
+        "screen_off_timeout",
+        "font_scale",
+        "accelerometer_rotation"
     )
 
     fun isAllowed(capability: DeviceCapability): Boolean = capability in allowed
@@ -99,5 +140,154 @@ object DeviceCapabilityPolicy {
     fun requiresConfirmation(capability: DeviceCapability): Boolean = when (capability) {
         DeviceCapability.CHANGE_APPROVED_SETTING -> true
         else -> false
+    }
+
+    fun requiresShizukuBinder(capability: DeviceCapability): Boolean = when (capability) {
+        DeviceCapability.LIST_LAUNCHABLE_APPS,
+        DeviceCapability.GET_PACKAGE_DETAILS,
+        DeviceCapability.OPEN_INSTALLED_APP,
+        DeviceCapability.READ_DEVICE_SETTINGS,
+        DeviceCapability.GET_DEVICE_INFO,
+        DeviceCapability.CHANGE_APPROVED_SETTING -> true
+    }
+
+    fun riskDescription(action: AgentAction.Device): String = when (action.capability) {
+        DeviceCapability.CHANGE_APPROVED_SETTING -> {
+            val key = action.arguments["key"].orEmpty()
+            val value = action.arguments["value"].orEmpty()
+            "Modify Android system setting '$key' to '$value'."
+        }
+        DeviceCapability.OPEN_INSTALLED_APP -> "Launch installed app '${action.arguments["package"].orEmpty()}'."
+        DeviceCapability.GET_PACKAGE_DETAILS -> "Inspect metadata for '${action.arguments["package"].orEmpty()}'."
+        DeviceCapability.LIST_LAUNCHABLE_APPS -> "List launchable apps installed on this device."
+        DeviceCapability.READ_DEVICE_SETTINGS -> "Read allow-listed Android setting '${action.arguments["key"].orEmpty()}'."
+        DeviceCapability.GET_DEVICE_INFO -> "Read safe Android device & Shizuku status."
+    }
+}
+
+object ActionArgumentValidator {
+    private val packageNameRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+    private val allowedWebSchemes = setOf("http", "https")
+
+    fun validateBrowser(action: AgentAction.Browser): String? {
+        return when (action.operation) {
+            BrowserOperation.NAVIGATE, BrowserOperation.NEW_TAB -> {
+                val url = action.arguments["url"]?.trim().orEmpty()
+                if (action.operation == BrowserOperation.NEW_TAB && url.isEmpty()) {
+                    null
+                } else {
+                    validateHttpUrl(url)
+                }
+            }
+            BrowserOperation.CLICK_ELEMENT -> {
+                val hasId = action.arguments["elementId"]?.toIntOrNull() != null
+                val hasSelector = !action.arguments["selector"].isNullOrBlank()
+                if (!hasId && !hasSelector) {
+                    "click_element requires a valid elementId or CSS selector"
+                } else null
+            }
+            BrowserOperation.FILL_FIELD -> {
+                val hasId = action.arguments["elementId"]?.toIntOrNull() != null
+                val hasSelector = !action.arguments["selector"].isNullOrBlank()
+                if (!hasId && !hasSelector) {
+                    "fill_field requires a valid elementId or CSS selector"
+                } else if (!action.arguments.containsKey("text")) {
+                    "fill_field requires a text argument"
+                } else null
+            }
+            BrowserOperation.SCROLL -> {
+                val dir = action.arguments["direction"]?.lowercase() ?: "down"
+                if (dir !in setOf("up", "down", "top", "bottom")) {
+                    "scroll direction must be one of: up, down, top, bottom"
+                } else null
+            }
+            BrowserOperation.SWITCH_TAB, BrowserOperation.CLOSE_TAB -> {
+                val indexStr = action.arguments["index"]
+                if (indexStr != null && (indexStr.toIntOrNull() == null || indexStr.toInt() < 0)) {
+                    "tab index must be a non-negative integer"
+                } else null
+            }
+            BrowserOperation.WAIT_FOR_IDLE -> {
+                val ms = action.arguments["ms"]?.toLongOrNull() ?: 800L
+                if (ms < 0L || ms > 10_000L) "wait ms must be between 0 and 10000" else null
+            }
+            else -> null
+        }
+    }
+
+    fun validateDevice(action: AgentAction.Device): String? {
+        return when (action.capability) {
+            DeviceCapability.GET_PACKAGE_DETAILS, DeviceCapability.OPEN_INSTALLED_APP -> {
+                val pkg = action.arguments["package"]?.trim().orEmpty()
+                if (!packageNameRegex.matches(pkg)) {
+                    "Invalid Android package name: '$pkg'"
+                } else null
+            }
+            DeviceCapability.READ_DEVICE_SETTINGS -> {
+                val key = action.arguments["key"]?.trim().orEmpty()
+                if (key.isNotEmpty() && key !in DeviceCapabilityPolicy.readableSettingsAllowList) {
+                    "Setting '$key' is not in the readable allow-list"
+                } else null
+            }
+            DeviceCapability.CHANGE_APPROVED_SETTING -> {
+                val key = action.arguments["key"]?.trim().orEmpty()
+                val value = action.arguments["value"]?.trim().orEmpty()
+                if (key !in DeviceCapabilityPolicy.writableSettingsAllowList) {
+                    "Setting '$key' is not in the writable allow-list"
+                } else if (value.isEmpty()) {
+                    "change_approved_setting requires a non-empty value"
+                } else {
+                    validateSettingValue(key, value)
+                }
+            }
+            DeviceCapability.LIST_LAUNCHABLE_APPS, DeviceCapability.GET_DEVICE_INFO -> null
+        }
+    }
+
+    private fun validateHttpUrl(rawUrl: String): String? {
+        if (rawUrl.isBlank()) return "URL must not be blank"
+        val normalized = if ("://" !in rawUrl) "https://$rawUrl" else rawUrl
+        val uri = runCatching { URI(normalized) }.getOrNull()
+            ?: return "Malformed URL: '$rawUrl'"
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme !in allowedWebSchemes) {
+            return "Blocked URL scheme '$scheme'. Only http and https are allowed."
+        }
+        if (uri.host.isNullOrBlank()) {
+            return "URL must include a valid host: '$rawUrl'"
+        }
+        return null
+    }
+
+    private fun validateSettingValue(key: String, value: String): String? = when (key) {
+        "screen_brightness" -> {
+            val v = value.toIntOrNull()
+            if (v == null || v !in 0..255) "screen_brightness must be an integer 0..255" else null
+        }
+        "screen_off_timeout" -> {
+            val v = value.toLongOrNull()
+            if (v == null || v !in 15_000L..1_800_000L) "screen_off_timeout must be 15000..1800000 ms" else null
+        }
+        "accelerometer_rotation" -> {
+            if (value != "0" && value != "1") "accelerometer_rotation must be 0 or 1" else null
+        }
+        "font_scale" -> {
+            val v = value.toFloatOrNull()
+            if (v == null || v !in 0.8f..1.6f) "font_scale must be between 0.8 and 1.6" else null
+        }
+        else -> "Unsupported setting key '$key'"
+    }
+
+    fun normalizeHttpUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        return if ("://" !in trimmed) "https://$trimmed" else trimmed
+    }
+
+    fun redactSensitiveArgs(args: Map<String, String>): Map<String, String> {
+        val sensitiveKeys = setOf("password", "token", "secret", "api_key", "apikey", "otp", "card")
+        return args.mapValues { (k, v) ->
+            if (sensitiveKeys.any { k.lowercase().contains(it) }) "••••••"
+            else v
+        }
     }
 }

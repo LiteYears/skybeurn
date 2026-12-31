@@ -1,0 +1,601 @@
+package de.baumann.browser.ai.runtime
+
+import android.content.Context
+import de.baumann.browser.ai.ActionArgumentValidator
+import de.baumann.browser.ai.ActionResult
+import de.baumann.browser.ai.AgentAction
+import de.baumann.browser.ai.DeviceCapabilityPolicy
+import de.baumann.browser.ai.HybridActionRouter
+import de.baumann.browser.ai.agent.AgentConfigStore
+import de.baumann.browser.ai.agent.AiProviderClient
+import de.baumann.browser.ai.browser.BrowserAutomationEngine
+import de.baumann.browser.ai.browser.BrowserTabBridge
+import de.baumann.browser.ai.browser.DomObserver
+import de.baumann.browser.ai.model.ActionSurface
+import de.baumann.browser.ai.model.AgentConfig
+import de.baumann.browser.ai.model.AgentStep
+import de.baumann.browser.ai.model.AgentTask
+import de.baumann.browser.ai.model.ChatMessage
+import de.baumann.browser.ai.model.DomSnapshot
+import de.baumann.browser.ai.model.LogEntry
+import de.baumann.browser.ai.model.MessageRole
+import de.baumann.browser.ai.model.PendingApproval
+import de.baumann.browser.ai.model.TaskStatus
+import de.baumann.browser.ai.model.VerificationStatus
+import de.baumann.browser.ai.shizuku.ShizukuConnection
+import de.baumann.browser.ai.shizuku.ShizukuDeviceAgent
+import de.baumann.browser.ai.verification.ResultVerifier
+import de.baumann.browser.ai.vision.VisionEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+
+/**
+ * Coordinates the full SkyBrowser AI Agent lifecycle:
+ * Observe -> Plan one action -> Policy check -> Execute -> Verify -> Checkpoint -> Repeat
+ */
+class AgentTaskRunner(private val appContext: Context) {
+
+    data class UiState(
+        val config: AgentConfig = AgentConfig(),
+        val task: AgentTask? = null,
+        val messages: List<ChatMessage> = emptyList(),
+        val logs: List<LogEntry> = emptyList(),
+        val streamingThought: String = "",
+        val shizukuState: ShizukuConnection.State = ShizukuConnection.State.UNAVAILABLE,
+        val shizukuLabel: String = "Unavailable",
+        val shizukuUid: Int = -1,
+        val pendingApproval: PendingApproval? = null,
+        val isTestingConnection: Boolean = false
+    ) {
+        val status: TaskStatus get() = task?.status ?: TaskStatus.IDLE
+        val isBusy: Boolean get() = status == TaskStatus.PLANNING || status == TaskStatus.RUNNING
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val configStore = AgentConfigStore(appContext)
+    private val checkpointStore = TaskCheckpointStore(File(appContext.filesDir, "skybrowser_agent_state.json"))
+    private val domObserver = DomObserver()
+    private val visionEngine = VisionEngine()
+    private val verifier = ResultVerifier()
+    private val aiClient = AiProviderClient()
+
+    private var tabBridge: BrowserTabBridge? = null
+    private var router: HybridActionRouter? = null
+    private var activeJob: Job? = null
+    private var pausedFlag = false
+    private var approvedActionOnce: AgentAction.Device? = null
+
+    val shizukuConnection = ShizukuConnection { nextState ->
+        _uiState.update {
+            it.copy(
+                shizukuState = nextState,
+                shizukuLabel = getShizukuStatusLabel(),
+                shizukuUid = shizukuConnectionUid()
+            )
+        }
+        log("INFO", "Shizuku", "State -> $nextState (${getShizukuStatusLabel()})")
+    }
+
+    private val _uiState = MutableStateFlow(UiState())
+    val uiState: StateFlow<UiState> = _uiState.asStateFlow()
+
+    init {
+        val config = configStore.load()
+        val persisted = checkpointStore.load()
+        val introMessages = if (persisted.messages.isEmpty()) {
+            listOf(
+                ChatMessage(
+                    role = MessageRole.SYSTEM,
+                    text = "SkyBrowser AI ready. Configure an NVIDIA NIM or OpenAI-compatible API key in Settings, then give me a web or device task."
+                )
+            )
+        } else {
+            persisted.messages
+        }
+        _uiState.value = UiState(
+            config = config,
+            task = persisted.task,
+            messages = introMessages,
+            shizukuState = shizukuConnection.state,
+            shizukuLabel = shizukuConnection.statusLabel(),
+            shizukuUid = shizukuConnection.uid()
+        )
+        runCatching { shizukuConnection.register() }
+        log("INFO", "Runtime", "Initialized SkyBrowser AI Agent runtime")
+    }
+
+    fun attachBrowserBridge(bridge: BrowserTabBridge) {
+        tabBridge = bridge
+        val browserExecutor = BrowserAutomationEngine(bridge, domObserver, visionEngine)
+        val deviceExecutor = ShizukuDeviceAgent(appContext, shizukuConnection)
+        router = HybridActionRouter(shizukuConnection, browserExecutor, deviceExecutor)
+        log("INFO", "Bridge", "Attached active BrowserTabBridge")
+    }
+
+    fun detachBrowserBridge(bridge: BrowserTabBridge) {
+        if (tabBridge === bridge) {
+            tabBridge = null
+        }
+    }
+
+    fun saveConfig(next: AgentConfig) {
+        configStore.save(next)
+        _uiState.update { it.copy(config = next) }
+        log("INFO", "Config", "Saved provider=${next.preset.displayName}, model=${next.model}")
+    }
+
+    fun testProviderConnection(config: AgentConfig, onResult: (Result<String>) -> Unit) {
+        scope.launch {
+            _uiState.update { it.copy(isTestingConnection = true) }
+            val result = aiClient.testConnection(config)
+            _uiState.update { it.copy(isTestingConnection = false) }
+            result.onSuccess { msg -> log("INFO", "AI", "Connection check OK: $msg") }
+                .onFailure { err -> log("ERROR", "AI", "Connection check failed: ${err.message}") }
+            onResult(result)
+        }
+    }
+
+    fun requestShizukuPermission() {
+        log("INFO", "Shizuku", "Requesting Shizuku permission")
+        runCatching { shizukuConnection.requestAccess() }
+            .onFailure { err -> log("ERROR", "Shizuku", "Request failed: ${err.message}") }
+    }
+
+    fun startGoal(rawGoal: String) {
+        val goal = rawGoal.trim()
+        if (goal.isEmpty()) return
+
+        val config = _uiState.value.config
+        addMessage(ChatMessage(role = MessageRole.USER, text = goal))
+
+        if (!config.isConfigured) {
+            val hint = "Please set your API key and model in SkyBrowser AI Settings (tap the gear icon) before running autonomous tasks."
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = hint))
+            log("WARN", "AI", "Blocked task start: API provider not configured")
+            return
+        }
+
+        if (tabBridge == null || router == null) {
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Browser engine is still initializing. Try again in a moment."))
+            return
+        }
+
+        stopCurrentJobOnly()
+        pausedFlag = false
+        approvedActionOnce = null
+
+        val task = AgentTask(
+            goal = goal,
+            status = TaskStatus.PLANNING,
+            maxSteps = config.maxSteps,
+            maxRetriesPerStep = config.maxRetriesPerStep
+        )
+        updateTask(task)
+        log("INFO", "Task", "Started goal: $goal")
+        launchLoop(task)
+    }
+
+    fun pauseTask() {
+        pausedFlag = true
+        val current = _uiState.value.task ?: return
+        if (current.status.isActive) {
+            val paused = current.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
+            updateTask(paused)
+            updateNotification(paused)
+            log("INFO", "Task", "Paused by user")
+        }
+    }
+
+    fun resumeTask() {
+        val current = _uiState.value.task ?: return
+        if (current.status != TaskStatus.PAUSED && current.status != TaskStatus.AWAITING_SHIZUKU) return
+        pausedFlag = false
+        val resumed = current.copy(status = TaskStatus.PLANNING, updatedAt = System.currentTimeMillis())
+        updateTask(resumed)
+        log("INFO", "Task", "Resumed by user")
+        launchLoop(resumed)
+    }
+
+    fun stopTask(reason: String = "Stopped by user.") {
+        pausedFlag = false
+        approvedActionOnce = null
+        stopCurrentJobOnly()
+        _uiState.update { it.copy(pendingApproval = null, streamingThought = "") }
+        val current = _uiState.value.task
+        if (current != null && (current.status.isActive || current.status == TaskStatus.PAUSED)) {
+            val cancelled = current.copy(
+                status = TaskStatus.CANCELLED,
+                lastError = reason,
+                updatedAt = System.currentTimeMillis()
+            )
+            updateTask(cancelled)
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = reason))
+        }
+        AgentForegroundService.hide(appContext)
+        log("INFO", "Task", reason)
+    }
+
+    fun approvePendingAction() {
+        val pending = _uiState.value.pendingApproval ?: return
+        val current = _uiState.value.task ?: return
+        approvedActionOnce = pending.action
+        _uiState.update { it.copy(pendingApproval = null) }
+        log("INFO", "Policy", "User approved once: ${pending.action.capability}")
+        launchLoop(current.copy(status = TaskStatus.RUNNING, updatedAt = System.currentTimeMillis()), forcedAction = pending.action)
+    }
+
+    fun denyPendingAction() {
+        val pending = _uiState.value.pendingApproval ?: return
+        val current = _uiState.value.task ?: return
+        approvedActionOnce = null
+        _uiState.update { it.copy(pendingApproval = null) }
+        val step = AgentStep(
+            index = pending.stepIndex,
+            surface = ActionSurface.DEVICE,
+            actionName = pending.action.capability.name,
+            arguments = ActionArgumentValidator.redactSensitiveArgs(pending.action.arguments),
+            resultSummary = "Denied by user",
+            verificationStatus = VerificationStatus.SKIPPED,
+            verificationDetail = "Local confirmation declined"
+        )
+        val updated = current.copy(
+            status = TaskStatus.PAUSED,
+            steps = current.steps + step,
+            updatedAt = System.currentTimeMillis()
+        )
+        updateTask(updated)
+        addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Denied ${pending.action.capability.name}. Task paused."))
+        log("WARN", "Policy", "User denied ${pending.action.capability}")
+        updateNotification(updated)
+    }
+
+    fun retryLastStep() {
+        val current = _uiState.value.task ?: return
+        if (current.status == TaskStatus.FAILED || current.status == TaskStatus.PAUSED) {
+            pausedFlag = false
+            val next = current.copy(status = TaskStatus.PLANNING, lastError = null, updatedAt = System.currentTimeMillis())
+            updateTask(next)
+            log("INFO", "Task", "Retrying task from step #${current.steps.size + 1}")
+            launchLoop(next)
+        }
+    }
+
+    fun clearHistory() {
+        stopCurrentJobOnly()
+        AgentForegroundService.hide(appContext)
+        checkpointStore.clear()
+        _uiState.update {
+            it.copy(
+                task = null,
+                pendingApproval = null,
+                streamingThought = "",
+                messages = listOf(
+                    ChatMessage(role = MessageRole.SYSTEM, text = "History cleared. Ready for a new task.")
+                )
+            )
+        }
+        log("INFO", "Runtime", "Cleared task history & checkpoints")
+    }
+
+    fun clearLogs() {
+        _uiState.update { it.copy(logs = emptyList()) }
+    }
+
+    fun exportLogsText(): String =
+        _uiState.value.logs.joinToString("\n") { "[${it.level}] ${it.tag}: ${it.message}" }
+
+    fun inspectCurrentPage() {
+        val bridge = tabBridge ?: return
+        scope.launch {
+            val snap = domObserver.observe(bridge.activeWebView())
+            val summary = "Page snapshot: '${snap.title.ifBlank { snap.url }}'\n" +
+                "URL: ${snap.url}\n" +
+                "Interactive elements: ${snap.elements.size}\n" +
+                "Scroll: ${snap.scrollY}/${snap.maxScrollY}"
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = summary))
+            log("INFO", "DOM", "Manual snapshot: ${snap.elements.size} elements on ${snap.url}")
+        }
+    }
+
+    private fun launchLoop(initialTask: AgentTask, forcedAction: AgentAction.Device? = null) {
+        stopCurrentJobOnly()
+        activeJob = scope.launch {
+            var task = initialTask
+            var pendingForced: AgentAction.Device? = forcedAction
+
+            try {
+                while (task.steps.size < task.maxSteps && !pausedFlag) {
+                    val activeBridge = tabBridge ?: throw IllegalStateException("Browser tab bridge detached")
+                    val activeRouter = router ?: throw IllegalStateException("Action router not initialized")
+                    val config = _uiState.value.config
+
+                    task = task.copy(status = TaskStatus.PLANNING, updatedAt = System.currentTimeMillis())
+                    updateTask(task)
+                    updateNotification(task)
+
+                    val stepIndex = task.steps.size + 1
+                    val beforeSnap = domObserver.observe(activeBridge.activeWebView())
+                    task = task.copy(activeUrl = beforeSnap.url, activeTitle = beforeSnap.title)
+
+                    val plannedAction: AgentAction
+                    var stepThought = ""
+
+                    if (pendingForced != null) {
+                        plannedAction = pendingForced
+                        pendingForced = null
+                        stepThought = "Executing user-approved device action."
+                    } else {
+                        val screenshotUrl = if (config.enableVisionGrounding) {
+                            visionEngine.captureAnnotatedScreenshot(
+                                webView = activeBridge.activeWebView(),
+                                elements = beforeSnap.elements,
+                                viewportWidth = beforeSnap.viewportWidth,
+                                viewportHeight = beforeSnap.viewportHeight
+                            )?.dataUrl
+                        } else null
+
+                        _uiState.update { it.copy(streamingThought = "") }
+                        val turnResult = aiClient.planNextTurn(
+                            config = config,
+                            goal = task.goal,
+                            snapshot = beforeSnap,
+                            recentSteps = task.steps,
+                            stepNumber = stepIndex,
+                            shizukuStatus = getShizukuStatusLabel(),
+                            screenshotDataUrl = screenshotUrl,
+                            onStreamDelta = { delta ->
+                                _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
+                            }
+                        )
+                        _uiState.update { it.copy(streamingThought = "") }
+
+                        val turn = turnResult.getOrElse { err ->
+                            val failed = task.copy(
+                                status = TaskStatus.FAILED,
+                                lastError = err.message ?: "AI request failed",
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            updateTask(failed)
+                            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Error: ${failed.lastError}"))
+                            log("ERROR", "AI", "Planning failed: ${failed.lastError}")
+                            AgentForegroundService.hide(appContext)
+                            return@launch
+                        }
+
+                        stepThought = turn.thought
+                        if (turn.isComplete) {
+                            val summary = turn.completionSummary.ifBlank { "Task completed." }
+                            val done = task.copy(
+                                status = TaskStatus.COMPLETED,
+                                finalSummary = summary,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            updateTask(done)
+                            addMessage(ChatMessage(role = MessageRole.AGENT, text = summary))
+                            log("INFO", "Task", "Completed: $summary")
+                            AgentForegroundService.hide(appContext)
+                            return@launch
+                        }
+                        if (turn.needsUserInput) {
+                            val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
+                            updateTask(paused)
+                            addMessage(ChatMessage(role = MessageRole.AGENT, text = turn.questionToUser))
+                            log("INFO", "Task", "Paused awaiting user input")
+                            updateNotification(paused)
+                            return@launch
+                        }
+                        plannedAction = turn.action ?: run {
+                            val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
+                            updateTask(paused)
+                            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "No action returned by model. Task paused."))
+                            return@launch
+                        }
+                    }
+
+                    if (pausedFlag) break
+
+                    task = task.copy(status = TaskStatus.RUNNING, updatedAt = System.currentTimeMillis())
+                    updateTask(task)
+                    updateNotification(task, actionLabel = describeAction(plannedAction))
+
+                    val isConfirmed = plannedAction is AgentAction.Device && approvedActionOnce == plannedAction
+                    if (isConfirmed) approvedActionOnce = null
+
+                    val startedMs = System.currentTimeMillis()
+                    var attempt = 0
+                    var finalResult: ActionResult
+                    var afterSnap: DomSnapshot = beforeSnap
+                    var verification = verifier.verify(plannedAction, ActionResult.Failed("Not run"), beforeSnap, beforeSnap)
+
+                    while (true) {
+                        finalResult = activeRouter.execute(plannedAction, userConfirmed = isConfirmed)
+                        if (finalResult is ActionResult.NeedsUserConfirmation && plannedAction is AgentAction.Device) {
+                            val pending = PendingApproval(
+                                stepIndex = stepIndex,
+                                action = plannedAction,
+                                reason = "Local safety policy requires explicit approval.",
+                                riskSummary = DeviceCapabilityPolicy.riskDescription(plannedAction)
+                            )
+                            val waiting = task.copy(status = TaskStatus.AWAITING_APPROVAL, updatedAt = System.currentTimeMillis())
+                            updateTask(waiting)
+                            _uiState.update { it.copy(pendingApproval = pending) }
+                            log("WARN", "Policy", "Awaiting confirmation for ${plannedAction.capability}")
+                            updateNotification(waiting, actionLabel = "Approval needed: ${plannedAction.capability}")
+                            return@launch
+                        }
+                        if (finalResult is ActionResult.NeedsShizukuPermission) {
+                            val waiting = task.copy(status = TaskStatus.AWAITING_SHIZUKU, updatedAt = System.currentTimeMillis())
+                            updateTask(waiting)
+                            addMessage(
+                                ChatMessage(
+                                    role = MessageRole.SYSTEM,
+                                    text = "Shizuku permission is required for device operations. Tap the Shizuku badge above to connect/grant access, then Resume."
+                                )
+                            )
+                            log("WARN", "Shizuku", "Waiting for Shizuku permission")
+                            updateNotification(waiting, actionLabel = "Shizuku permission needed")
+                            return@launch
+                        }
+
+                        afterSnap = domObserver.observe(activeBridge.activeWebView())
+                        verification = verifier.verify(plannedAction, finalResult, beforeSnap, afterSnap)
+                        if (verification.passed || !verification.retryable || attempt >= task.maxRetriesPerStep || pausedFlag) {
+                            break
+                        }
+                        attempt++
+                        log("WARN", "Verify", "Step #$stepIndex retry $attempt/${task.maxRetriesPerStep}: ${verification.actual}")
+                        delay(450L)
+                    }
+
+                    val durationMs = System.currentTimeMillis() - startedMs
+                    val resultSummary = when (finalResult) {
+                        is ActionResult.Success -> finalResult.summary
+                        is ActionResult.Failed -> "Failed: ${finalResult.reason}"
+                        is ActionResult.Rejected -> "Rejected: ${finalResult.reason}"
+                        ActionResult.NeedsShizukuPermission -> "Needs Shizuku permission"
+                        ActionResult.NeedsUserConfirmation -> "Needs user confirmation"
+                    }
+
+                    val step = AgentStep(
+                        index = stepIndex,
+                        surface = when (plannedAction) {
+                            is AgentAction.Browser -> ActionSurface.BROWSER
+                            is AgentAction.Device -> ActionSurface.DEVICE
+                        },
+                        actionName = describeActionName(plannedAction),
+                        arguments = ActionArgumentValidator.redactSensitiveArgs(
+                            when (plannedAction) {
+                                is AgentAction.Browser -> plannedAction.arguments
+                                is AgentAction.Device -> plannedAction.arguments
+                            }
+                        ),
+                        thought = stepThought,
+                        resultSummary = resultSummary,
+                        verificationStatus = verification.status,
+                        verificationDetail = verification.actual,
+                        durationMs = durationMs,
+                        retryAttempt = attempt
+                    )
+
+                    task = task.copy(
+                        steps = task.steps + step,
+                        activeUrl = afterSnap.url,
+                        activeTitle = afterSnap.title,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    updateTask(task)
+                    addMessage(
+                        ChatMessage(
+                            role = MessageRole.AGENT,
+                            text = "${step.actionName}: $resultSummary",
+                            stepId = step.id
+                        )
+                    )
+                    log(
+                        if (verification.passed) "INFO" else "WARN",
+                        step.surface.name,
+                        "#${step.index} ${step.actionName} -> $resultSummary [${verification.status}]"
+                    )
+
+                    if (pausedFlag) break
+                    delay(250L)
+                }
+
+                if (pausedFlag) {
+                    val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
+                    updateTask(paused)
+                    updateNotification(paused)
+                } else if (task.steps.size >= task.maxSteps && task.status.isActive) {
+                    val stopped = task.copy(
+                        status = TaskStatus.PAUSED,
+                        lastError = "Reached max step budget (${task.maxSteps}).",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    updateTask(stopped)
+                    addMessage(ChatMessage(role = MessageRole.SYSTEM, text = stopped.lastError!!))
+                    AgentForegroundService.hide(appContext)
+                }
+            } catch (_: CancellationException) {
+                // Cancellation handled explicitly by stopTask / new goal.
+            } catch (err: Throwable) {
+                val failed = task.copy(
+                    status = TaskStatus.FAILED,
+                    lastError = err.message ?: "Unexpected runtime error",
+                    updatedAt = System.currentTimeMillis()
+                )
+                updateTask(failed)
+                addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Runtime error: ${failed.lastError}"))
+                log("ERROR", "Runtime", "Unhandled exception: ${failed.lastError}")
+                AgentForegroundService.hide(appContext)
+            }
+        }
+    }
+
+    private fun stopCurrentJobOnly() {
+        activeJob?.cancel()
+        activeJob = null
+    }
+
+    private fun updateTask(task: AgentTask) {
+        _uiState.update { it.copy(task = task) }
+        checkpointStore.save(task, _uiState.value.messages)
+    }
+
+    private fun addMessage(message: ChatMessage) {
+        _uiState.update { it.copy(messages = (it.messages + message).takeLast(120)) }
+        checkpointStore.save(_uiState.value.task, _uiState.value.messages)
+    }
+
+    private fun updateNotification(task: AgentTask, actionLabel: String = "") {
+        if (!_uiState.value.config.enableBackgroundService) {
+            AgentForegroundService.hide(appContext)
+            return
+        }
+        val title = when (task.status) {
+            TaskStatus.PAUSED -> "SkyBrowser AI — Paused"
+            TaskStatus.AWAITING_APPROVAL -> "SkyBrowser AI — Approval Needed"
+            TaskStatus.AWAITING_SHIZUKU -> "SkyBrowser AI — Shizuku Needed"
+            else -> "SkyBrowser AI — Step ${task.steps.size + 1}/${task.maxSteps}"
+        }
+        val text = actionLabel.ifBlank { task.goal }
+        AgentForegroundService.showOrUpdate(
+            context = appContext,
+            title = title,
+            text = text,
+            isPaused = task.status == TaskStatus.PAUSED
+        )
+    }
+
+    private fun describeAction(action: AgentAction): String = when (action) {
+        is AgentAction.Browser -> action.operation.name.lowercase().replace('_', ' ')
+        is AgentAction.Device -> action.capability.name.lowercase().replace('_', ' ')
+    }
+
+    private fun describeActionName(action: AgentAction): String = when (action) {
+        is AgentAction.Browser -> action.operation.name
+        is AgentAction.Device -> action.capability.name
+    }
+
+    private fun getShizukuStatusLabel(): String = runCatching { shizukuConnection.statusLabel() }.getOrDefault("Unavailable")
+    private fun shizukuConnectionUid(): Int = runCatching { shizukuConnection.uid() }.getOrDefault(-1)
+
+    private fun log(level: String, tag: String, message: String) {
+        val entry = LogEntry(level = level, tag = tag, message = message)
+        _uiState.update { it.copy(logs = (it.logs + entry).takeLast(250)) }
+    }
+
+    fun release() {
+        runCatching { shizukuConnection.unregister() }
+        stopCurrentJobOnly()
+    }
+}

@@ -29,3 +29,5 @@ app/debug/*
 app/release/*
 # Built application files
 /build/
+debug.keystore
+.kotlin/

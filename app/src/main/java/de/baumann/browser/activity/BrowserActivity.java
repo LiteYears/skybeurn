@@ -126,10 +126,24 @@ import static android.webkit.WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
 import static de.baumann.browser.unit.BrowserUnit.URL_ABOUT_BLANK;
 
 import org.woheller69.freeDroidWarn.FreeDroidWarn;
+import de.baumann.browser.ai.SkyBrowserApp;
+import de.baumann.browser.ai.browser.BrowserTabBridge;
+import de.baumann.browser.ai.model.TabSummary;
+import de.baumann.browser.ai.runtime.AgentForegroundService;
+import de.baumann.browser.ai.runtime.AgentTaskRunner;
+import de.baumann.browser.ai.ui.AgentBottomSheetDialog;
+import de.baumann.browser.ai.ui.AgentOverlayBinder;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+import android.Manifest;
+import android.content.pm.PackageManager;
 
-public class BrowserActivity extends AppCompatActivity implements BrowserController {
+public class BrowserActivity extends AppCompatActivity implements BrowserController, BrowserTabBridge {
 
     public static boolean isVisible = false;
+    private static final int REQUEST_POST_NOTIFICATIONS = 4202;
+    private AgentTaskRunner skyAgentRunner;
+    private AgentOverlayBinder skyOverlayBinder;
     // Menus
 
     private RecordAdapter adapter;
@@ -234,6 +248,9 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         sp.edit().putString("openTabs", TextUtils.join("‚‗‚", openTabs)).apply();
         sp.edit().putString("openTabSettings", TextUtils.join("‚‗‚", openTabSettings)).apply();
         isVisible = false;
+        if (skyOverlayBinder != null) {
+            skyOverlayBinder.stop();
+        }
         super.onPause();
     }
 
@@ -314,6 +331,7 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         initTabDialog();
         initSearchPanel();
         initOverview();
+        initSkyBrowserAgent();
 
         //restore open Tabs from shared preferences if app got killed
         ArrayList<String> openTabs;
@@ -371,9 +389,17 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
     public void onResume() {
         super.onResume();
         isVisible = true;
+        if (skyOverlayBinder != null) {
+            skyOverlayBinder.start();
+        }
         initTabDialog();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         ScriptUnit.initScripts(this);
+
+        if (getIntent() != null && getIntent().getBooleanExtra(AgentForegroundService.EXTRA_OPEN_AGENT, false)) {
+            getIntent().removeExtra(AgentForegroundService.EXTRA_OPEN_AGENT);
+            openSkyBrowserAgent();
+        }
 
         //disable Microphone, Camera, and Location if permissions have been withdrawn
         if (sp.getBoolean("sp_microphone", false) && !HelperUnit.checkPermissionsMic(this))  sp.edit().putBoolean("sp_microphone",false).apply();
@@ -425,8 +451,16 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         }
         BrowserContainer.clear();
 
+        if (skyOverlayBinder != null) {
+            skyOverlayBinder.stop();
+        }
+        if (skyAgentRunner != null) {
+            skyAgentRunner.detachBrowserBridge(this);
+        }
         unregisterReceiver(downloadReceiver);
-        ninjaWebView.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
+        if (ninjaWebView != null) {
+            ninjaWebView.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
+        }
         super.onDestroy();
     }
 
@@ -610,6 +644,11 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             addAlbum(getString(R.string.app_name), getHomeUrl(), true, null);
             return true;
         });
+
+        ImageButton omnibox_ai = findViewById(R.id.omnibox_ai);
+        if (omnibox_ai != null) {
+            omnibox_ai.setOnClickListener(v -> openSkyBrowserAgent());
+        }
 
         bottomAppBar = findViewById(R.id.bottomAppBar);
         bottomAppBar.setOnApplyWindowInsetsListener(null);
@@ -2124,5 +2163,104 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             ninjaWebView.setIsBackPressed(true);
             ninjaWebView.goBack();
         }
+    }
+
+    private void initSkyBrowserAgent() {
+        if (getApplication() instanceof SkyBrowserApp) {
+            skyAgentRunner = ((SkyBrowserApp) getApplication()).getAgentRunner();
+            skyAgentRunner.attachBrowserBridge(this);
+            View livePill = findViewById(R.id.sky_agent_live_pill);
+            if (livePill != null) {
+                skyOverlayBinder = new AgentOverlayBinder(skyAgentRunner, livePill, () -> {
+                    openSkyBrowserAgent();
+                    return kotlin.Unit.INSTANCE;
+                });
+            }
+        }
+    }
+
+    public void openSkyBrowserAgent() {
+        if (skyAgentRunner == null) return;
+        HelperUnit.hideSoftKeyboard(omniBox_text, context);
+        AgentBottomSheetDialog sheet = new AgentBottomSheetDialog(
+                this,
+                skyAgentRunner,
+                () -> {
+                    requestNotificationPermissionIfNeeded();
+                    return kotlin.Unit.INSTANCE;
+                }
+        );
+        sheet.show();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                        this,
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        REQUEST_POST_NOTIFICATIONS
+                );
+            }
+        }
+    }
+
+    @Override
+    public WebView activeWebView() {
+        return currentAlbumController instanceof WebView ? (WebView) currentAlbumController : ninjaWebView;
+    }
+
+    @Override
+    public List<TabSummary> listTabs() {
+        List<TabSummary> summaries = new ArrayList<>();
+        List<AlbumController> list = BrowserContainer.list();
+        for (int i = 0; i < list.size(); i++) {
+            AlbumController controller = list.get(i);
+            String title = "";
+            String url = "";
+            if (controller instanceof NinjaWebView) {
+                NinjaWebView wv = (NinjaWebView) controller;
+                title = wv.getTitle() != null ? wv.getTitle() : "";
+                url = wv.getUrl() != null ? wv.getUrl() : "";
+            }
+            summaries.add(new TabSummary(i, title, url, controller == currentAlbumController));
+        }
+        return summaries;
+    }
+
+    @Override
+    public boolean openNewTab(String url, boolean foreground) {
+        String target = (url == null || url.trim().isEmpty()) ? getHomeUrl() : url.trim();
+        addAlbum(getString(R.string.app_name), target, foreground, null);
+        return true;
+    }
+
+    @Override
+    public boolean switchToTab(int index) {
+        if (index < 0 || index >= BrowserContainer.size()) return false;
+        showAlbum(BrowserContainer.get(index));
+        return true;
+    }
+
+    @Override
+    public boolean closeTab(Integer index) {
+        if (BrowserContainer.size() <= 1) return false;
+        AlbumController target = index == null ? currentAlbumController
+                : (index >= 0 && index < BrowserContainer.size() ? BrowserContainer.get(index) : null);
+        if (target == null) return false;
+        AlbumController next = (target == currentAlbumController)
+                ? nextAlbumController(true)
+                : currentAlbumController;
+        if (tab_container != null) {
+            tab_container.removeView(target.getAlbumView());
+        }
+        BrowserContainer.remove(target);
+        if (next != null && BrowserContainer.indexOf(next) != -1) {
+            showAlbum(next);
+        } else if (BrowserContainer.size() > 0) {
+            showAlbum(BrowserContainer.get(0));
+        }
+        return true;
     }
 }

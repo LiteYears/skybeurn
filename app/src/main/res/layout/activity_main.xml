@@ -15,6 +15,63 @@
         android:layout_height="match_parent"
         android:layout_marginBottom="64dp" />
 
+    <!-- Floating Live SkyBrowser AI Status Pill -->
+    <LinearLayout
+        android:id="@+id/sky_agent_live_pill"
+        android:layout_width="wrap_content"
+        android:layout_height="40dp"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_sky_pill"
+        android:elevation="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingEnd="6dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:src="@drawable/ic_sky_agent"
+            app:tint="@color/skyAccent"
+            android:contentDescription="@null" />
+
+        <TextView
+            android:id="@+id/sky_pill_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="6dp"
+            android:maxWidth="180dp"
+            android:ellipsize="end"
+            android:singleLine="true"
+            android:text="SkyBrowser AI"
+            android:textColor="@android:color/white"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/sky_pill_pause"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/sky_agent_pause"
+            android:padding="6dp"
+            android:src="@drawable/ic_pause"
+            app:tint="@android:color/white" />
+
+        <ImageButton
+            android:id="@+id/sky_pill_stop"
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/sky_agent_stop"
+            android:padding="6dp"
+            android:src="@drawable/ic_sky_stop"
+            app:tint="@color/skyError" />
+    </LinearLayout>
+
     <com.google.android.material.bottomappbar.BottomAppBar
         android:id="@+id/bottomAppBar"
         android:layout_width="match_parent"
@@ -142,6 +199,18 @@
                         android:textColor="?colorLight"
                         android:textColorHint="?colorHint"
                         android:textStyle="normal" />
+
+                    <ImageButton
+                        android:id="@+id/omnibox_ai"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_marginStart="2dp"
+                        android:background="?attr/actionBarItemBackground"
+                        android:contentDescription="@string/sky_agent_open"
+                        android:padding="4dp"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/ic_sky_agent"
+                        app:tint="@color/skyAccent" />
 
                     <ImageButton
                         android:id="@+id/omnibox_desktop"

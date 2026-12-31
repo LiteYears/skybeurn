@@ -3,7 +3,7 @@
 <resources>
 
     <!-- App -->
-    <string name="app_name" translatable="false">FREE Browser</string>
+    <string name="app_name" translatable="false">SkyBrowser</string>
     <string name="app_ok">OK</string>
     <string name="app_cancel">Cancel</string>
     <string name="app_done">Done</string>
@@ -52,7 +52,7 @@
     <string name="menu_shareClipboard">Copy to clipboard</string>
 
     <string name="menu_other_searchSite">Search on site</string>
-    <string name="menu_other_info">About \"FREE Browser\"</string>
+    <string name="menu_other_info">About \"SkyBrowser\"</string>
 
     <!-- Dialog -->
     <string name="dialog_title_hint">Title:</string>
@@ -200,9 +200,9 @@
     <string name="toast_input_empty">You haven\'t input anything</string>
     <string name="toast_invalid_domain">Invalid domain</string>
     <string name="toast_webview_forward">Can\'t load next site</string>
-    <string name="toast_permission_sdCard">\"FREE Browser\" needs the permission to \"read and write on your storage\". This is needed to download files, taking screenshots and making backups of your data.</string>
-    <string name="toast_restart">You must restart \"FREE Browser\" to apply changes. Close now?</string>
-    <string name="toast_quit">Do you want to quit \"FREE Browser\"?</string>
+    <string name="toast_permission_sdCard">\"SkyBrowser\" needs the permission to \"read and write on your storage\". This is needed to download files, taking screenshots and making backups of your data.</string>
+    <string name="toast_restart">You must restart \"SkyBrowser\" to apply changes. Close now?</string>
+    <string name="toast_quit">Do you want to quit \"SkyBrowser\"?</string>
     <string name="toast_quit_TAB">Do you want to close the TAB?</string>
     <string name="toast_downloadComplete">Download complete. Open file manager?</string>
     <string name="toast_unsecured">Website uses an unsecured connection (\"http\"). Try a secure connection (\"https\")?</string>
@@ -234,4 +234,25 @@
     <string name="setting_title_custom_host_list">Additional domains</string>
     <string name="setting_summary_search_engine_brave">Brave</string>
     <string name="setting_title_proxy">Proxy</string>
+
+    <!-- SkyBrowser AI Agent -->
+    <string name="sky_agent_title">SkyBrowser AI</string>
+    <string name="sky_agent_open">Open SkyBrowser AI Agent</string>
+    <string name="sky_agent_tab_chat">Chat</string>
+    <string name="sky_agent_tab_steps">Activity</string>
+    <string name="sky_agent_tab_logs">Logs</string>
+    <string name="sky_agent_input_hint">Ask SkyBrowser to browse, automate, or inspect…</string>
+    <string name="sky_agent_send">Send</string>
+    <string name="sky_agent_pause">Pause</string>
+    <string name="sky_agent_resume">Resume</string>
+    <string name="sky_agent_stop">Stop</string>
+    <string name="sky_agent_retry">Retry</string>
+    <string name="sky_agent_clear">Clear</string>
+    <string name="sky_agent_copy">Copy</string>
+    <string name="sky_agent_approve">Approve Once</string>
+    <string name="sky_agent_deny">Deny</string>
+    <string name="sky_agent_settings">AI Agent Settings</string>
+    <string name="sky_agent_shizuku_status">Shizuku</string>
+    <string name="sky_agent_notif_channel">SkyBrowser Agent Tasks</string>
+    <string name="sky_agent_notif_channel_desc">Live progress and controls for background AI agent tasks</string>
 </resources>

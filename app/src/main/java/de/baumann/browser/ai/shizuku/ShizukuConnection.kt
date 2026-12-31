@@ -82,6 +82,39 @@ class ShizukuConnection(
         }.getOrDefault(false)
     }
 
+    fun uid(): Int {
+        if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) return -1
+        return runCatching { Shizuku.getUid() }.getOrDefault(-1)
+    }
+
+    fun privilegeLevel(): PrivilegeLevel = when (uid()) {
+        0 -> PrivilegeLevel.ROOT
+        2000 -> PrivilegeLevel.ADB_SHELL
+        -1 -> PrivilegeLevel.NONE
+        else -> PrivilegeLevel.CUSTOM_UID
+    }
+
+    fun statusLabel(): String = when (state) {
+        State.READY -> when (privilegeLevel()) {
+            PrivilegeLevel.ROOT -> "Ready (Root)"
+            PrivilegeLevel.ADB_SHELL -> "Ready (ADB)"
+            else -> "Ready"
+        }
+        State.BINDER_CONNECTED -> "Tap to Grant"
+        State.PERMISSION_REQUIRED -> "Approval Needed"
+        State.PERMISSION_DENIED -> "Denied"
+        State.BINDER_DEAD -> "Disconnected"
+        State.UNSUPPORTED_VERSION -> "Unsupported"
+        State.UNAVAILABLE -> "Unavailable"
+    }
+
+    enum class PrivilegeLevel {
+        NONE,
+        ADB_SHELL,
+        ROOT,
+        CUSTOM_UID
+    }
+
     private fun refreshState() {
         val connected = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!connected) {

@@ -1,0 +1,57 @@
+package de.baumann.browser.ai.agent
+
+import android.content.Context
+import de.baumann.browser.ai.model.AgentConfig
+import de.baumann.browser.ai.model.ProviderPreset
+
+/**
+ * Persists SkyBrowser AI provider and runtime configuration in dedicated private preferences.
+ * API keys are never logged.
+ */
+class AgentConfigStore(context: Context) {
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun load(): AgentConfig {
+        val presetName = prefs.getString(KEY_PRESET, ProviderPreset.NVIDIA_NIM.name)
+        val preset = runCatching { ProviderPreset.valueOf(presetName ?: "") }
+            .getOrDefault(ProviderPreset.NVIDIA_NIM)
+        return AgentConfig(
+            preset = preset,
+            baseUrl = prefs.getString(KEY_BASE_URL, preset.defaultBaseUrl) ?: preset.defaultBaseUrl,
+            apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
+            model = prefs.getString(KEY_MODEL, preset.defaultModel) ?: preset.defaultModel,
+            maxSteps = prefs.getInt(KEY_MAX_STEPS, 15).coerceIn(3, 50),
+            maxRetriesPerStep = prefs.getInt(KEY_MAX_RETRIES, 2).coerceIn(0, 5),
+            enableDeviceAgent = prefs.getBoolean(KEY_ENABLE_DEVICE, true),
+            enableBackgroundService = prefs.getBoolean(KEY_ENABLE_BACKGROUND, true),
+            enableVisionGrounding = prefs.getBoolean(KEY_ENABLE_VISION, false)
+        )
+    }
+
+    fun save(config: AgentConfig) {
+        prefs.edit()
+            .putString(KEY_PRESET, config.preset.name)
+            .putString(KEY_BASE_URL, config.baseUrl.trim().trimEnd('/'))
+            .putString(KEY_API_KEY, config.apiKey.trim())
+            .putString(KEY_MODEL, config.model.trim())
+            .putInt(KEY_MAX_STEPS, config.maxSteps.coerceIn(3, 50))
+            .putInt(KEY_MAX_RETRIES, config.maxRetriesPerStep.coerceIn(0, 5))
+            .putBoolean(KEY_ENABLE_DEVICE, config.enableDeviceAgent)
+            .putBoolean(KEY_ENABLE_BACKGROUND, config.enableBackgroundService)
+            .putBoolean(KEY_ENABLE_VISION, config.enableVisionGrounding)
+            .apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "skybrowser_ai_config"
+        private const val KEY_PRESET = "preset"
+        private const val KEY_BASE_URL = "base_url"
+        private const val KEY_API_KEY = "api_key"
+        private const val KEY_MODEL = "model"
+        private const val KEY_MAX_STEPS = "max_steps"
+        private const val KEY_MAX_RETRIES = "max_retries"
+        private const val KEY_ENABLE_DEVICE = "enable_device"
+        private const val KEY_ENABLE_BACKGROUND = "enable_background"
+        private const val KEY_ENABLE_VISION = "enable_vision"
+    }
+}
