@@ -64,6 +64,7 @@ enum class BrowserOperation {
     NAVIGATE,
     READ_PAGE,
     CLICK_ELEMENT,
+    CLICK_AT,
     FILL_FIELD,
     PRESS_ENTER,
     SCROLL,
@@ -75,6 +76,7 @@ enum class BrowserOperation {
     CLOSE_TAB,
     LIST_TABS,
     CAPTURE_SCREENSHOT,
+    OCR_SCREEN,
     WAIT_FOR_IDLE
 }
 
@@ -182,15 +184,24 @@ object ActionArgumentValidator {
             BrowserOperation.CLICK_ELEMENT -> {
                 val hasId = action.arguments["elementId"]?.toIntOrNull() != null
                 val hasSelector = !action.arguments["selector"].isNullOrBlank()
-                if (!hasId && !hasSelector) {
-                    "click_element requires a valid elementId or CSS selector"
+                val hasText = !action.arguments["text"].isNullOrBlank()
+                if (!hasId && !hasSelector && !hasText) {
+                    "click_element requires an elementId, selector, or text"
+                } else null
+            }
+            BrowserOperation.CLICK_AT -> {
+                val x = action.arguments["x"]?.toFloatOrNull()
+                val y = action.arguments["y"]?.toFloatOrNull()
+                if (x == null || y == null || x !in 0f..1f || y !in 0f..1f) {
+                    "click_at requires normalized x and y floats in 0.0..1.0"
                 } else null
             }
             BrowserOperation.FILL_FIELD -> {
                 val hasId = action.arguments["elementId"]?.toIntOrNull() != null
                 val hasSelector = !action.arguments["selector"].isNullOrBlank()
-                if (!hasId && !hasSelector) {
-                    "fill_field requires a valid elementId or CSS selector"
+                val hasTextTarget = !action.arguments["label"].isNullOrBlank()
+                if (!hasId && !hasSelector && !hasTextTarget) {
+                    "fill_field requires a valid elementId, CSS selector, or label"
                 } else if (!action.arguments.containsKey("text")) {
                     "fill_field requires a text argument"
                 } else null

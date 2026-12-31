@@ -35,6 +35,7 @@ object AgentSettingsDialog {
         val maxRetriesInput: TextInputEditText = view.findViewById(R.id.settings_max_retries)
         val deviceSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_device)
         val bgSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_background)
+        val ocrSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_ocr)
         val visionSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_vision)
         val cursorSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_cursor)
         val autoPeekSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_auto_peek)
@@ -60,6 +61,7 @@ object AgentSettingsDialog {
         maxRetriesInput.setText(current.maxRetriesPerStep.toString())
         deviceSwitch.isChecked = current.enableDeviceAgent
         bgSwitch.isChecked = current.enableBackgroundService
+        ocrSwitch.isChecked = current.enableOcrGrounding
         visionSwitch.isChecked = current.enableVisionGrounding
         cursorSwitch.isChecked = current.showLiveCursor
         autoPeekSwitch.isChecked = current.autoPeekBrowser
@@ -84,15 +86,17 @@ object AgentSettingsDialog {
 
         fun collectConfig(): AgentConfig {
             val chosenPreset = presets.getOrElse(spinner.selectedItemPosition) { ProviderPreset.NVIDIA_NIM }
+            val parsedLimit = maxStepsInput.text?.toString()?.toIntOrNull() ?: 0
             return AgentConfig(
                 preset = chosenPreset,
                 baseUrl = baseUrlInput.text?.toString()?.trim().orEmpty().ifBlank { chosenPreset.defaultBaseUrl },
                 apiKey = apiKeyInput.text?.toString()?.trim().orEmpty(),
                 model = modelInput.text?.toString()?.trim().orEmpty().ifBlank { chosenPreset.defaultModel },
-                maxSteps = maxStepsInput.text?.toString()?.toIntOrNull()?.coerceIn(3, 50) ?: 15,
+                maxSteps = if (parsedLimit <= 0) 0 else parsedLimit.coerceIn(3, 500),
                 maxRetriesPerStep = maxRetriesInput.text?.toString()?.toIntOrNull()?.coerceIn(0, 5) ?: 2,
                 enableDeviceAgent = deviceSwitch.isChecked,
                 enableBackgroundService = bgSwitch.isChecked,
+                enableOcrGrounding = ocrSwitch.isChecked,
                 enableVisionGrounding = visionSwitch.isChecked,
                 showLiveCursor = cursorSwitch.isChecked,
                 autoPeekBrowser = autoPeekSwitch.isChecked

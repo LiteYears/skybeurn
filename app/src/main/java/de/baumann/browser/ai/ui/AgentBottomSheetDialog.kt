@@ -196,12 +196,16 @@ class AgentBottomSheetDialog(
                 val modelLabel = state.config.model.substringAfterLast('/')
                 statusText.text = when (status) {
                     TaskStatus.IDLE -> "Idle · $modelLabel"
-                    TaskStatus.PLANNING -> "Planning step ${(task?.steps?.size ?: 0) + 1}/${task?.maxSteps ?: state.config.maxSteps}…"
+                    TaskStatus.PLANNING -> {
+                        val nextNum = (task?.steps?.size ?: 0) + 1
+                        val max = task?.maxSteps ?: state.config.maxSteps
+                        if (max > 0) "Working on #$nextNum/$max…" else "Working on goal (#$nextNum)…"
+                    }
                     TaskStatus.RUNNING -> "Executing action…"
                     TaskStatus.AWAITING_APPROVAL -> "Waiting for your approval"
                     TaskStatus.AWAITING_SHIZUKU -> "Waiting for Shizuku permission"
-                    TaskStatus.PAUSED -> "Paused · ${task?.steps?.size ?: 0} steps done"
-                    TaskStatus.COMPLETED -> "Completed · ${task?.steps?.size ?: 0} steps"
+                    TaskStatus.PAUSED -> "Paused · ${task?.steps?.size ?: 0} actions done"
+                    TaskStatus.COMPLETED -> "Completed · ${task?.steps?.size ?: 0} actions"
                     TaskStatus.FAILED -> "Failed · tap Retry or edit goal"
                     TaskStatus.CANCELLED -> "Stopped"
                 }

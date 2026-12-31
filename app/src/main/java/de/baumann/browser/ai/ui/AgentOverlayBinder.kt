@@ -65,7 +65,7 @@ class AgentOverlayBinder(
                 val lastAction = state.task?.steps?.lastOrNull()?.actionName
                     ?.lowercase()?.replace('_', ' ')
 
-                stepBadge.text = "$stepCount/$maxSteps"
+                stepBadge.text = if (maxSteps > 0) "$stepCount/$maxSteps" else "#$stepCount"
                 label.text = when (status) {
                     TaskStatus.PLANNING -> "Planning…"
                     TaskStatus.RUNNING -> lastAction?.replaceFirstChar { it.uppercase() } ?: "Running…"

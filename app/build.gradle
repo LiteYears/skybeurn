@@ -68,10 +68,11 @@ dependencies {
     implementation "dev.rikka.shizuku:api:${shizukuVersion}"
     implementation "dev.rikka.shizuku:provider:${shizukuVersion}"
 
-    // SkyBrowser AI Agent runtime & networking.
+    // SkyBrowser AI Agent runtime, networking & on-device OCR.
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
 
     // Unit testing for router, parser, verifier, and checkpoint store.
     testImplementation 'junit:junit:4.13.2'

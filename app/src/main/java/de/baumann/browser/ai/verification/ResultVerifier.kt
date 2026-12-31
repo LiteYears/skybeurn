@@ -86,7 +86,8 @@ class ResultVerifier {
                     confidence = if (ok) 0.9f else 0.5f
                 )
             }
-            BrowserOperation.CLICK_ELEMENT -> {
+            BrowserOperation.CLICK_ELEMENT,
+            BrowserOperation.CLICK_AT -> {
                 val urlChanged = after.url != before.url
                 val textChanged = after.visibleText != before.visibleText
                 val elemDelta = after.elements.size != before.elements.size
@@ -98,9 +99,9 @@ class ResultVerifier {
                         if (scrollChanged) add("scrollY ${before.scrollY}->${after.scrollY}")
                         if (textChanged && !urlChanged) add("DOM text updated")
                     }.joinToString(", ")
-                    VerificationResult(true, "UI state responds to click", evidence, 0.85f)
+                    VerificationResult(true, "UI state responds to click", evidence, 0.88f)
                 } else {
-                    VerificationResult(true, "Click dispatched", "Click sent; no major DOM delta observed yet", 0.45f)
+                    VerificationResult(true, "Click dispatched", "Click sent; no major DOM delta observed yet", 0.50f)
                 }
             }
             BrowserOperation.FILL_FIELD -> {
@@ -167,6 +168,10 @@ class ResultVerifier {
             BrowserOperation.CAPTURE_SCREENSHOT -> {
                 val hasSize = (result.data["width"]?.toIntOrNull() ?: 0) > 0
                 VerificationResult(hasSize, "Screenshot captured", result.summary, if (hasSize) 0.95f else 0.8f)
+            }
+            BrowserOperation.OCR_SCREEN -> {
+                val count = result.data["regionCount"]?.toIntOrNull() ?: 0
+                VerificationResult(true, "OCR text map scanned", "$count text regions found", if (count > 0) 0.92f else 0.6f)
             }
             BrowserOperation.WAIT_FOR_IDLE -> VerificationResult(true, "Wait elapsed", result.summary, 0.8f)
         }

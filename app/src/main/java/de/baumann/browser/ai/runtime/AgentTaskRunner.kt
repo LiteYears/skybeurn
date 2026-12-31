@@ -66,6 +66,7 @@ class AgentTaskRunner(private val appContext: Context) {
     private val checkpointStore = TaskCheckpointStore(File(appContext.filesDir, "skybrowser_agent_state.json"))
     private val domObserver = DomObserver()
     private val visionEngine = VisionEngine()
+    private val ocrEngine = de.baumann.browser.ai.vision.VisionOcrEngine()
     private val verifier = ResultVerifier()
     private val aiClient = AiProviderClient()
 
@@ -121,6 +122,7 @@ class AgentTaskRunner(private val appContext: Context) {
             tabBridge = bridge,
             domObserver = domObserver,
             visionEngine = visionEngine,
+            ocrEngine = ocrEngine,
             cursorProvider = { cursorController },
             isCursorEnabled = { _uiState.value.config.showLiveCursor }
         )
@@ -377,7 +379,7 @@ class AgentTaskRunner(private val appContext: Context) {
             var pendingForced: AgentAction.Device? = forcedAction
 
             try {
-                while (task.steps.size < task.maxSteps && !pausedFlag) {
+                while (!pausedFlag && (task.maxSteps <= 0 || task.steps.size < task.maxSteps)) {
                     val activeBridge = tabBridge ?: throw IllegalStateException("Browser tab bridge detached")
                     val activeRouter = router ?: throw IllegalStateException("Action router not initialized")
                     val config = _uiState.value.config
@@ -387,7 +389,20 @@ class AgentTaskRunner(private val appContext: Context) {
                     updateNotification(task)
 
                     val stepIndex = task.steps.size + 1
-                    val beforeSnap = domObserver.observe(activeBridge.activeWebView())
+                    val rawSnap = domObserver.observe(activeBridge.activeWebView())
+                    val prevStep = task.steps.lastOrNull()
+                    val shouldRunOcr = config.enableOcrGrounding && (
+                        rawSnap.elements.size < 12 ||
+                        rawSnap.hasCanvas ||
+                        rawSnap.overlays.isNotEmpty() ||
+                        (prevStep != null && prevStep.verificationStatus != VerificationStatus.VERIFIED)
+                    )
+                    val beforeSnap = if (shouldRunOcr) {
+                        val regions = ocrEngine.scanViewport(activeBridge.activeWebView())
+                        rawSnap.copy(ocrRegions = regions)
+                    } else {
+                        rawSnap
+                    }
                     task = task.copy(activeUrl = beforeSnap.url, activeTitle = beforeSnap.title)
 
                     val plannedAction: AgentAction
@@ -603,10 +618,10 @@ class AgentTaskRunner(private val appContext: Context) {
                     val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
                     updateTask(paused)
                     updateNotification(paused)
-                } else if (task.steps.size >= task.maxSteps && task.status.isActive) {
+                } else if (task.maxSteps > 0 && task.steps.size >= task.maxSteps && task.status.isActive) {
                     val stopped = task.copy(
                         status = TaskStatus.PAUSED,
-                        lastError = "Reached max step budget (${task.maxSteps}).",
+                        lastError = "Reached optional step limit (${task.maxSteps}).",
                         updatedAt = System.currentTimeMillis()
                     )
                     updateTask(stopped)
@@ -653,7 +668,11 @@ class AgentTaskRunner(private val appContext: Context) {
             TaskStatus.PAUSED -> "SkyBrowser AI — Paused"
             TaskStatus.AWAITING_APPROVAL -> "SkyBrowser AI — Approval Needed"
             TaskStatus.AWAITING_SHIZUKU -> "SkyBrowser AI — Shizuku Needed"
-            else -> "SkyBrowser AI — Step ${task.steps.size + 1}/${task.maxSteps}"
+            else -> if (task.maxSteps > 0) {
+                "SkyBrowser AI — Action #${task.steps.size + 1}/${task.maxSteps}"
+            } else {
+                "SkyBrowser AI — Working (#${task.steps.size + 1})"
+            }
         }
         val text = actionLabel.ifBlank { task.goal }
         AgentForegroundService.showOrUpdate(

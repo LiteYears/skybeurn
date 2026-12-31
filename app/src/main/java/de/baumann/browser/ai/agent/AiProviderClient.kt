@@ -326,6 +326,7 @@ class AiProviderClient(
             "navigate" -> AgentAction.Browser(BrowserOperation.NAVIGATE, args)
             "read_page" -> AgentAction.Browser(BrowserOperation.READ_PAGE, args)
             "click_element" -> AgentAction.Browser(BrowserOperation.CLICK_ELEMENT, args)
+            "click_at" -> AgentAction.Browser(BrowserOperation.CLICK_AT, args)
             "fill_field" -> AgentAction.Browser(BrowserOperation.FILL_FIELD, args)
             "press_enter" -> AgentAction.Browser(BrowserOperation.PRESS_ENTER, args)
             "scroll" -> AgentAction.Browser(BrowserOperation.SCROLL, args)
@@ -337,6 +338,7 @@ class AiProviderClient(
             "close_tab" -> AgentAction.Browser(BrowserOperation.CLOSE_TAB, args)
             "list_tabs" -> AgentAction.Browser(BrowserOperation.LIST_TABS, args)
             "capture_screenshot" -> AgentAction.Browser(BrowserOperation.CAPTURE_SCREENSHOT, args)
+            "ocr_screen" -> AgentAction.Browser(BrowserOperation.OCR_SCREEN, args)
             "wait_for_idle" -> AgentAction.Browser(BrowserOperation.WAIT_FOR_IDLE, args)
 
             "list_launchable_apps" -> AgentAction.Device(DeviceCapability.LIST_LAUNCHABLE_APPS, args)

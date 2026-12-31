@@ -20,11 +20,12 @@ class AgentConfigStore(context: Context) {
             baseUrl = prefs.getString(KEY_BASE_URL, preset.defaultBaseUrl) ?: preset.defaultBaseUrl,
             apiKey = prefs.getString(KEY_API_KEY, "") ?: "",
             model = prefs.getString(KEY_MODEL, preset.defaultModel) ?: preset.defaultModel,
-            maxSteps = prefs.getInt(KEY_MAX_STEPS, 15).coerceIn(3, 50),
+            maxSteps = prefs.getInt(KEY_MAX_STEPS, 0).let { if (it <= 0) 0 else it.coerceIn(3, 500) },
             maxRetriesPerStep = prefs.getInt(KEY_MAX_RETRIES, 2).coerceIn(0, 5),
             enableDeviceAgent = prefs.getBoolean(KEY_ENABLE_DEVICE, true),
             enableBackgroundService = prefs.getBoolean(KEY_ENABLE_BACKGROUND, true),
             enableVisionGrounding = prefs.getBoolean(KEY_ENABLE_VISION, false),
+            enableOcrGrounding = prefs.getBoolean(KEY_ENABLE_OCR, true),
             showLiveCursor = prefs.getBoolean(KEY_SHOW_CURSOR, true),
             autoPeekBrowser = prefs.getBoolean(KEY_AUTO_PEEK, true)
         )
@@ -36,11 +37,12 @@ class AgentConfigStore(context: Context) {
             .putString(KEY_BASE_URL, config.baseUrl.trim().trimEnd('/'))
             .putString(KEY_API_KEY, config.apiKey.trim())
             .putString(KEY_MODEL, config.model.trim())
-            .putInt(KEY_MAX_STEPS, config.maxSteps.coerceIn(3, 50))
+            .putInt(KEY_MAX_STEPS, if (config.maxSteps <= 0) 0 else config.maxSteps.coerceIn(3, 500))
             .putInt(KEY_MAX_RETRIES, config.maxRetriesPerStep.coerceIn(0, 5))
             .putBoolean(KEY_ENABLE_DEVICE, config.enableDeviceAgent)
             .putBoolean(KEY_ENABLE_BACKGROUND, config.enableBackgroundService)
             .putBoolean(KEY_ENABLE_VISION, config.enableVisionGrounding)
+            .putBoolean(KEY_ENABLE_OCR, config.enableOcrGrounding)
             .putBoolean(KEY_SHOW_CURSOR, config.showLiveCursor)
             .putBoolean(KEY_AUTO_PEEK, config.autoPeekBrowser)
             .apply()
@@ -57,6 +59,7 @@ class AgentConfigStore(context: Context) {
         private const val KEY_ENABLE_DEVICE = "enable_device"
         private const val KEY_ENABLE_BACKGROUND = "enable_background"
         private const val KEY_ENABLE_VISION = "enable_vision"
+        private const val KEY_ENABLE_OCR = "enable_ocr"
         private const val KEY_SHOW_CURSOR = "show_live_cursor"
         private const val KEY_AUTO_PEEK = "auto_peek_browser"
     }

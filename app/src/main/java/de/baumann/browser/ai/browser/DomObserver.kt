@@ -13,9 +13,11 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
- * Extracts a comprehensive, sanitized DOM snapshot and assigns stable temporary
- * `data-sky-id` markers to interactive elements — including SVG/icon mobile menu
- * buttons — plus key offscreen navigation links (e.g. /join, /login, /signup).
+ * Extracts a fast, semantic DOM + layout snapshot including:
+ * - Page headings (h1-h3) for instant layout comprehension
+ * - Active blocking overlays / modals / cookie banners
+ * - Interactive elements with normalized (normX, normY) coords & hit-test occlusion status
+ * - SVG/icon mobile menu buttons and key offscreen navigation links
  *
  * Security:
  * - Never returns password, OTP, or credit card input values.
@@ -50,10 +52,17 @@ class DomObserver {
     internal fun parseSnapshot(jsonText: String): DomSnapshot {
         return runCatching {
             val obj = JSONObject(jsonText)
+            val vw = obj.optInt("viewportWidth", 1).coerceAtLeast(1).toFloat()
+            val vh = obj.optInt("viewportHeight", 1).coerceAtLeast(1).toFloat()
+
             val elementsArray = obj.optJSONArray("elements") ?: JSONArray()
             val elements = ArrayList<DomElement>(elementsArray.length())
             for (i in 0 until elementsArray.length()) {
                 val item = elementsArray.optJSONObject(i) ?: continue
+                val left = item.optDouble("left", 0.0).toFloat()
+                val top = item.optDouble("top", 0.0).toFloat()
+                val right = item.optDouble("right", 0.0).toFloat()
+                val bottom = item.optDouble("bottom", 0.0).toFloat()
                 elements.add(
                     DomElement(
                         id = item.optInt("id", i + 1),
@@ -66,13 +75,31 @@ class DomObserver {
                         selector = item.optString("selector", ""),
                         disabled = item.optBoolean("disabled", false),
                         isSensitive = item.optBoolean("sensitive", false),
-                        left = item.optDouble("left", 0.0).toFloat(),
-                        top = item.optDouble("top", 0.0).toFloat(),
-                        right = item.optDouble("right", 0.0).toFloat(),
-                        bottom = item.optDouble("bottom", 0.0).toFloat()
+                        left = left,
+                        top = top,
+                        right = right,
+                        bottom = bottom,
+                        normX = (((left + right) / 2f) / vw).coerceIn(0f, 1f),
+                        normY = (((top + bottom) / 2f) / vh).coerceIn(0f, 1f),
+                        occluded = item.optBoolean("occluded", false)
                     )
                 )
             }
+
+            val headingsArr = obj.optJSONArray("headings") ?: JSONArray()
+            val headings = ArrayList<String>(headingsArr.length())
+            for (i in 0 until headingsArr.length()) {
+                val h = headingsArr.optString(i, "").trim()
+                if (h.isNotEmpty()) headings.add(h)
+            }
+
+            val overlaysArr = obj.optJSONArray("overlays") ?: JSONArray()
+            val overlays = ArrayList<String>(overlaysArr.length())
+            for (i in 0 until overlaysArr.length()) {
+                val ov = overlaysArr.optString(i, "").trim()
+                if (ov.isNotEmpty()) overlays.add(ov)
+            }
+
             val offArray = obj.optJSONArray("offscreenLinks") ?: JSONArray()
             val offscreen = ArrayList<OffscreenLink>(offArray.length())
             for (i in 0 until offArray.length()) {
@@ -87,15 +114,19 @@ class DomObserver {
                     )
                 )
             }
+
             DomSnapshot(
                 url = obj.optString("url", ""),
                 title = obj.optString("title", ""),
                 scrollX = obj.optInt("scrollX", 0),
                 scrollY = obj.optInt("scrollY", 0),
                 maxScrollY = obj.optInt("maxScrollY", 0),
-                viewportWidth = obj.optInt("viewportWidth", 0),
-                viewportHeight = obj.optInt("viewportHeight", 0),
+                viewportWidth = vw.toInt(),
+                viewportHeight = vh.toInt(),
                 visibleText = obj.optString("text", ""),
+                headings = headings,
+                overlays = overlays,
+                hasCanvas = obj.optBoolean("hasCanvas", false),
                 elements = elements,
                 offscreenLinks = offscreen
             )
@@ -140,6 +171,15 @@ class DomObserver {
 
     function isInViewport(rect) {
       return rect.bottom >= -10 && rect.top <= vh + 120 && rect.right >= -10 && rect.left <= vw + 60;
+    }
+
+    function isOccluded(el, rect) {
+      var cx = Math.max(1, Math.min(vw - 1, (rect.left + rect.right) / 2));
+      var cy = Math.max(1, Math.min(vh - 1, (rect.top + rect.bottom) / 2));
+      if (cy < 0 || cy > vh || cx < 0 || cx > vw) return false;
+      var hit = document.elementFromPoint(cx, cy);
+      if (!hit) return false;
+      return hit !== el && !el.contains(hit) && !hit.contains(el);
     }
 
     function isSensitive(el) {
@@ -191,6 +231,35 @@ class DomObserver {
       return '';
     }
 
+    // Semantic layout headings
+    var headings = [];
+    var hNodes = document.querySelectorAll('h1, h2, h3');
+    for (var hi = 0; hi < hNodes.length && headings.length < 12; hi++) {
+      if (!isRendered(hNodes[hi])) continue;
+      var ht = (hNodes[hi].innerText || '').replace(/\s+/g, ' ').trim().slice(0, 70);
+      if (ht) headings.push(hNodes[hi].tagName + ': ' + ht);
+    }
+
+    // Detect active modals / cookie banners / fixed overlays
+    var overlays = [];
+    var overlayNodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i]');
+    for (var oi = 0; oi < overlayNodes.length && overlays.length < 6; oi++) {
+      var ov = overlayNodes[oi];
+      if (!isRendered(ov)) continue;
+      var ovRect = ov.getBoundingClientRect();
+      if (ovRect.width < 120 || ovRect.height < 40) continue;
+      var ovText = (ov.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+      if (ovText) overlays.push(ovText);
+    }
+
+    // Detect large interactive <canvas> elements
+    var hasCanvas = false;
+    var canvases = document.querySelectorAll('canvas');
+    for (var ci = 0; ci < canvases.length; ci++) {
+      var cr = canvases[ci].getBoundingClientRect();
+      if (cr.width >= 150 && cr.height >= 150) { hasCanvas = true; break; }
+    }
+
     var candidates = document.querySelectorAll(
       'a[href], button, summary, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="textbox"], [role="searchbox"], [role="tab"], [contenteditable="true"], [onclick]'
     );
@@ -198,7 +267,7 @@ class DomObserver {
     var elements = [];
     var offscreenLinks = [];
     var seenOffHref = {};
-    var priorityRegex = /(join|sign.?up|signup|register|create.?account|log.?in|login|sign.?in|signin|account|search|menu|pricing|docs|models)/i;
+    var priorityRegex = /(join|sign.?up|signup|register|create.?account|log.?in|login|sign.?in|signin|account|search|menu|pricing|docs|models|accept|agree|dismiss|close)/i;
     var nextId = 1;
 
     for (var j = 0; j < candidates.length; j++) {
@@ -216,7 +285,7 @@ class DomObserver {
 
       if (isRendered(el)) {
         var rect = el.getBoundingClientRect();
-        if (isInViewport(rect) && elements.length < 85) {
+        if (isInViewport(rect) && elements.length < 95) {
           el.setAttribute('data-sky-id', String(nextId));
           elements.push({
             id: nextId,
@@ -229,6 +298,7 @@ class DomObserver {
             selector: buildSelector(el),
             disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
             sensitive: sensitive,
+            occluded: isOccluded(el, rect),
             left: Math.round(rect.left),
             top: Math.round(rect.top),
             right: Math.round(rect.right),
@@ -239,7 +309,6 @@ class DomObserver {
         }
       }
 
-      // Collect high-value navigation/account links even if offscreen or inside collapsed mobile menus
       if (href && !seenOffHref[href] && offscreenLinks.length < 30) {
         var combined = (text + ' ' + label + ' ' + href);
         if (priorityRegex.test(combined) || offscreenLinks.length < 10) {
@@ -267,11 +336,14 @@ class DomObserver {
       viewportWidth: Math.round(vw),
       viewportHeight: Math.round(vh),
       text: rawText,
+      headings: headings,
+      overlays: overlays,
+      hasCanvas: hasCanvas,
       elements: elements,
       offscreenLinks: offscreenLinks
     });
   } catch (e) {
-    return JSON.stringify({ url: location.href || '', title: document.title || '', text: '', elements: [], offscreenLinks: [] });
+    return JSON.stringify({ url: location.href || '', title: document.title || '', text: '', headings: [], overlays: [], hasCanvas: false, elements: [], offscreenLinks: [] });
   }
 })();
 """

@@ -111,4 +111,28 @@ class HybridActionRouterTest {
         assertEquals("••••••", redacted["api_key"])
         assertFalse(redacted.values.any { it.contains("superSecret") || it.contains("nvapi") })
     }
+
+    @Test
+    fun clickAt_validNormalizedCoords_routesToBrowser() = runTest {
+        val result = router().execute(
+            AgentAction.Browser(BrowserOperation.CLICK_AT, mapOf("x" to "0.42", "y" to "0.78"))
+        )
+        assertTrue(result is ActionResult.Success)
+    }
+
+    @Test
+    fun clickAt_outOfBounds_rejected() = runTest {
+        val result = router().execute(
+            AgentAction.Browser(BrowserOperation.CLICK_AT, mapOf("x" to "1.5", "y" to "0.5"))
+        )
+        assertTrue(result is ActionResult.Rejected)
+    }
+
+    @Test
+    fun clickElement_withTextFallback_allowed() = runTest {
+        val result = router().execute(
+            AgentAction.Browser(BrowserOperation.CLICK_ELEMENT, mapOf("text" to "Sign Up"))
+        )
+        assertTrue(result is ActionResult.Success)
+    }
 }

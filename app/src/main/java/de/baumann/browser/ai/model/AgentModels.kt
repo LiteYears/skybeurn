@@ -69,11 +69,12 @@ data class AgentConfig(
     val baseUrl: String = ProviderPreset.NVIDIA_NIM.defaultBaseUrl,
     val apiKey: String = "",
     val model: String = ProviderPreset.NVIDIA_NIM.defaultModel,
-    val maxSteps: Int = 15,
+    val maxSteps: Int = 0, // 0 = unlimited; runs until goal completes
     val maxRetriesPerStep: Int = 2,
     val enableDeviceAgent: Boolean = true,
     val enableBackgroundService: Boolean = true,
     val enableVisionGrounding: Boolean = false,
+    val enableOcrGrounding: Boolean = true,
     val showLiveCursor: Boolean = true,
     val autoPeekBrowser: Boolean = true
 ) {
@@ -118,7 +119,7 @@ data class AgentTask(
     val status: TaskStatus = TaskStatus.IDLE,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-    val maxSteps: Int = 15,
+    val maxSteps: Int = 0, // 0 = runs until goal finished
     val maxRetriesPerStep: Int = 2,
     val steps: List<AgentStep> = emptyList(),
     val finalSummary: String? = null,
@@ -148,7 +149,10 @@ data class DomElement(
     val left: Float,
     val top: Float,
     val right: Float,
-    val bottom: Float
+    val bottom: Float,
+    val normX: Float = 0f,
+    val normY: Float = 0f,
+    val occluded: Boolean = false
 ) {
     val displayLabel: String
         get() = listOf(label, text, href)
@@ -163,6 +167,16 @@ data class OffscreenLink(
     val tag: String = "a"
 )
 
+data class OcrRegion(
+    val text: String,
+    val normX: Float,
+    val normY: Float,
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f
+)
+
 data class DomSnapshot(
     val url: String = "",
     val title: String = "",
@@ -172,8 +186,12 @@ data class DomSnapshot(
     val viewportWidth: Int = 0,
     val viewportHeight: Int = 0,
     val visibleText: String = "",
+    val headings: List<String> = emptyList(),
+    val overlays: List<String> = emptyList(),
+    val hasCanvas: Boolean = false,
     val elements: List<DomElement> = emptyList(),
     val offscreenLinks: List<OffscreenLink> = emptyList(),
+    val ocrRegions: List<OcrRegion> = emptyList(),
     val capturedAt: Long = System.currentTimeMillis()
 ) {
     val isBlank: Boolean
@@ -182,7 +200,7 @@ data class DomSnapshot(
     val scrollPercent: Int
         get() = if (maxScrollY <= 0) 100 else ((scrollY.toFloat() / maxScrollY.toFloat()) * 100f).toInt().coerceIn(0, 100)
 
-    fun toPromptSummary(maxTextChars: Int = 2800, maxElements: Int = 70): String {
+    fun toPromptSummary(maxTextChars: Int = 2800, maxElements: Int = 85): String {
         val sb = StringBuilder()
         val scrollHint = when {
             maxScrollY <= 20 -> "SINGLE-SCREEN (no vertical scroll)"
@@ -193,21 +211,41 @@ data class DomSnapshot(
         sb.appendLine("URL: $url")
         sb.appendLine("Title: $title")
         sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY [$scrollHint] (viewport=${viewportWidth}x${viewportHeight})")
+        if (overlays.isNotEmpty()) {
+            sb.appendLine("ACTIVE OVERLAYS / MODALS (consider dismissing first if blocking):")
+            overlays.take(5).forEach { sb.appendLine("  ! $it") }
+        }
+        if (headings.isNotEmpty()) {
+            sb.appendLine("Page structure (headings): ${headings.take(10).joinToString(" | ")}")
+        }
+        if (hasCanvas) {
+            sb.appendLine("Note: Page contains <canvas> UI — prefer OCR coordinates (click_at) if target is not in DOM.")
+        }
         if (elements.isNotEmpty()) {
             sb.appendLine("Visible interactive elements (${minOf(elements.size, maxElements)} of ${elements.size}):")
             elements.take(maxElements).forEach { el ->
                 val sensitiveTag = if (el.isSensitive) " [SENSITIVE-REDACTED]" else ""
                 val disabledTag = if (el.disabled) " [DISABLED]" else ""
+                val occludedTag = if (el.occluded) " [COVERED]" else ""
                 val typePart = if (el.inputType.isNotBlank()) " type=${el.inputType}" else ""
                 val rolePart = if (el.role.isNotBlank()) " role=${el.role}" else ""
                 val hrefPart = if (el.href.isNotBlank() && el.tag == "a") " href=${el.href}" else ""
-                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$disabledTag$sensitiveTag ${el.displayLabel}")
+                val posPart = if (el.normX > 0f || el.normY > 0f) {
+                    " @(${"%.2f".format(el.normX)},${"%.2f".format(el.normY)})"
+                } else ""
+                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$posPart$disabledTag$occludedTag$sensitiveTag ${el.displayLabel}")
             }
         } else {
             sb.appendLine("Visible interactive elements: none detected in viewport")
         }
+        if (ocrRegions.isNotEmpty()) {
+            sb.appendLine("On-screen OCR text map (use click_at with x,y if DOM misses a target):")
+            ocrRegions.take(40).forEach { r ->
+                sb.appendLine("  [OCR] @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)}) \"${r.text.take(65)}\"")
+            }
+        }
         if (offscreenLinks.isNotEmpty()) {
-            sb.appendLine("Key offscreen/navigation links (you can scroll OR navigate directly to href):")
+            sb.appendLine("Key offscreen/navigation links (scroll OR navigate directly to href):")
             offscreenLinks.take(25).forEach { link ->
                 sb.appendLine("  [OFFSCREEN] <${link.tag} href=${link.href}> ${link.label}")
             }
