@@ -162,8 +162,12 @@ class AgentBottomSheetDialog(
 
         chipInspect.setOnClickListener { runner.inspectCurrentPage() }
         chipSummarize.setOnClickListener { dispatchPrompt("Read this page and summarize its key points clearly.") }
-        chipApps.setOnClickListener { dispatchPrompt("List the installed launchable apps on this Android device using Shizuku.") }
-        chipDevice.setOnClickListener { dispatchPrompt("Check device info, battery, network, and Shizuku privilege level.") }
+        chipApps.setOnClickListener {
+            runner.runDeviceCapabilityDirectly(de.baumann.browser.ai.DeviceCapability.LIST_LAUNCHABLE_APPS)
+        }
+        chipDevice.setOnClickListener {
+            runner.runDeviceCapabilityDirectly(de.baumann.browser.ai.DeviceCapability.GET_DEVICE_INFO)
+        }
 
         copyLogsBtn.setOnClickListener {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

@@ -52,55 +52,113 @@ class AiProviderClient(
                 maxSteps = config.maxSteps
             )
 
-            val messages = JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", systemPrompt))
-                if (screenshotDataUrl != null && config.enableVisionGrounding) {
-                    val parts = JSONArray()
-                        .put(JSONObject().put("type", "text").put("text", userText))
-                        .put(
-                            JSONObject()
-                                .put("type", "image_url")
-                                .put("image_url", JSONObject().put("url", screenshotDataUrl))
-                        )
-                    put(JSONObject().put("role", "user").put("content", parts))
-                } else {
-                    put(JSONObject().put("role", "user").put("content", userText))
-                }
-            }
-
-            val payload = JSONObject()
-                .put("model", config.model)
-                .put("messages", messages)
-                .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
-                .put("tool_choice", "auto")
-                .put("temperature", 0.2)
-                .put("max_tokens", 700)
-                .put("stream", true)
-
             val endpoint = buildChatEndpoint(config.baseUrl)
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .post(payload.toString().toRequestBody(jsonMediaType))
-                .header("Accept", "text/event-stream, application/json")
-            if (config.apiKey.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${config.apiKey}")
-            }
+            var includeScreenshot = screenshotDataUrl != null && config.enableVisionGrounding
+            var attempt = 0
+            val maxRetries = 2
+            var lastError: Throwable? = null
 
-            httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string()?.take(300).orEmpty()
-                    throw IllegalStateException("API HTTP ${response.code}: ${errBody.ifBlank { response.message }}")
+            while (attempt <= maxRetries) {
+                val messages = JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    if (includeScreenshot && screenshotDataUrl != null) {
+                        val parts = JSONArray()
+                            .put(JSONObject().put("type", "text").put("text", userText))
+                            .put(
+                                JSONObject()
+                                    .put("type", "image_url")
+                                    .put("image_url", JSONObject().put("url", screenshotDataUrl))
+                            )
+                        put(JSONObject().put("role", "user").put("content", parts))
+                    } else {
+                        put(JSONObject().put("role", "user").put("content", userText))
+                    }
                 }
 
-                val body = response.body ?: throw IllegalStateException("Empty API response body")
-                if (contentType.contains("text/event-stream")) {
-                    parseSseStream(BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)), onStreamDelta)
+                val payload = JSONObject()
+                    .put("model", config.model)
+                    .put("messages", messages)
+                    .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
+                    .put("tool_choice", "auto")
+                    .put("temperature", 0.2)
+                    .put("max_tokens", 700)
+                    .put("stream", true)
+
+                val reqBuilder = Request.Builder()
+                    .url(endpoint)
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .header("Accept", "text/event-stream, application/json")
+                if (config.apiKey.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer ${config.apiKey}")
+                }
+
+                val callResult = runCatching {
+                    httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        if (!response.isSuccessful) {
+                            val errBody = response.body?.string()?.take(350).orEmpty()
+                            throw HttpApiException(
+                                code = response.code,
+                                rawMessage = errBody.ifBlank { response.message }
+                            )
+                        }
+                        val body = response.body ?: throw IllegalStateException("Empty API response body")
+                        if (contentType.contains("text/event-stream")) {
+                            parseSseStream(BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)), onStreamDelta)
+                        } else {
+                            parseNonStreamingResponse(body.string())
+                        }
+                    }
+                }
+
+                if (callResult.isSuccess) {
+                    return@runCatching callResult.getOrThrow()
+                }
+
+                val err = callResult.exceptionOrNull()!!
+                lastError = err
+                val isTransientHttp = err is HttpApiException && err.code in setOf(429, 502, 503, 504)
+                val isSafetyOutage = err is HttpApiException &&
+                    err.code == 503 &&
+                    err.rawMessage.contains("content safety screening", ignoreCase = true)
+
+                // NVIDIA NIM's content safety screening outage hits image requests most heavily;
+                // drop the screenshot once and retry with DOM-only context.
+                if (isSafetyOutage && includeScreenshot) {
+                    includeScreenshot = false
+                    attempt++
+                    kotlinx.coroutines.delay(900L)
+                    continue
+                }
+
+                if (isTransientHttp && attempt < maxRetries) {
+                    val backoffMs = if (attempt == 0) 1200L else 2500L
+                    attempt++
+                    kotlinx.coroutines.delay(backoffMs)
+                    continue
+                }
+
+                throw if (err is HttpApiException) {
+                    IllegalStateException(formatHttpError(err.code, err.rawMessage))
                 } else {
-                    val raw = body.string()
-                    parseNonStreamingResponse(raw)
+                    err
                 }
             }
+
+            throw lastError ?: IllegalStateException("AI request failed after retries")
+        }
+    }
+
+    internal class HttpApiException(val code: Int, val rawMessage: String) :
+        IllegalStateException("API HTTP $code: $rawMessage")
+
+    internal fun formatHttpError(code: Int, rawMessage: String): String {
+        return if (code == 503 && rawMessage.contains("content safety screening", ignoreCase = true)) {
+            "Upstream API outage (HTTP 503): the provider's content safety screening service is temporarily unavailable. " +
+                "This is a known server-side issue on NVIDIA NIM endpoints (especially with screenshots or long contexts). " +
+                "Try disabling Visual Grounding, switching models, or using another OpenAI-compatible endpoint (OpenRouter, Groq, OpenAI, or Ollama) in Settings."
+        } else {
+            "API HTTP $code: $rawMessage"
         }
     }
 

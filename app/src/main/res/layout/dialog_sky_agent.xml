@@ -236,7 +236,10 @@
         android:id="@+id/agent_tabs"
         android:layout_width="match_parent"
         android:layout_height="42dp"
+        android:background="@color/skySurface"
+        app:tabBackground="@color/skySurface"
         app:tabIndicatorColor="@color/skyAccent"
+        app:tabIndicatorHeight="3dp"
         app:tabSelectedTextColor="@color/skyAccentDark"
         app:tabTextColor="@color/skyTextSecondary"
         app:tabGravity="fill"
@@ -304,7 +307,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="Inspect DOM"
-                        android:textSize="11sp" />
+                        android:textColor="@color/skyAccentDark"
+                        android:textSize="11sp"
+                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipStrokeColor="@color/skyBorder"
+                        app:chipStrokeWidth="1dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_summarize"
@@ -313,7 +320,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="Summarize page"
-                        android:textSize="11sp" />
+                        android:textColor="@color/skyAccentDark"
+                        android:textSize="11sp"
+                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipStrokeColor="@color/skyBorder"
+                        app:chipStrokeWidth="1dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_apps"
@@ -322,7 +333,11 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:text="List device apps"
-                        android:textSize="11sp" />
+                        android:textColor="@color/skyAccentDark"
+                        android:textSize="11sp"
+                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipStrokeColor="@color/skyBorder"
+                        app:chipStrokeWidth="1dp" />
 
                     <com.google.android.material.chip.Chip
                         android:id="@+id/chip_quick_device"
@@ -330,7 +345,11 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Device info"
-                        android:textSize="11sp" />
+                        android:textColor="@color/skyAccentDark"
+                        android:textSize="11sp"
+                        app:chipBackgroundColor="@color/skyAccentSoft"
+                        app:chipStrokeColor="@color/skyBorder"
+                        app:chipStrokeWidth="1dp" />
                 </LinearLayout>
             </HorizontalScrollView>
 

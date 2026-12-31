@@ -307,6 +307,49 @@ class AgentTaskRunner(private val appContext: Context) {
         }
     }
 
+    fun runDeviceCapabilityDirectly(
+        capability: de.baumann.browser.ai.DeviceCapability,
+        arguments: Map<String, String> = emptyMap()
+    ) {
+        val activeRouter = router ?: run {
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Browser engine is still initializing."))
+            return
+        }
+        scope.launch {
+            val label = capability.name.lowercase().replace('_', ' ')
+            addMessage(ChatMessage(role = MessageRole.USER, text = "Run local Shizuku action: $label"))
+            val action = AgentAction.Device(capability = capability, arguments = arguments)
+            val started = System.currentTimeMillis()
+            val result = activeRouter.execute(action, userConfirmed = false)
+            val duration = System.currentTimeMillis() - started
+            val summary = when (result) {
+                is ActionResult.Success -> result.summary
+                is ActionResult.Failed -> "Failed: ${result.reason}"
+                is ActionResult.Rejected -> "Rejected: ${result.reason}"
+                ActionResult.NeedsShizukuPermission -> "Shizuku permission is required. Tap the Shizuku badge above to grant access."
+                ActionResult.NeedsUserConfirmation -> "This action requires explicit approval in the approval banner."
+            }
+            val verification = verifier.verify(action, result, DomSnapshot(), DomSnapshot())
+            val currentTask = _uiState.value.task ?: AgentTask(
+                goal = "Direct device inspection",
+                status = TaskStatus.COMPLETED
+            )
+            val step = AgentStep(
+                index = currentTask.steps.size + 1,
+                surface = ActionSurface.DEVICE,
+                actionName = capability.name,
+                arguments = ActionArgumentValidator.redactSensitiveArgs(arguments),
+                resultSummary = summary,
+                verificationStatus = verification.status,
+                verificationDetail = verification.actual,
+                durationMs = duration
+            )
+            updateTask(currentTask.copy(steps = currentTask.steps + step, updatedAt = System.currentTimeMillis()))
+            addMessage(ChatMessage(role = MessageRole.AGENT, text = summary, stepId = step.id))
+            log(if (result is ActionResult.Success) "INFO" else "WARN", "DEVICE", "Direct ${capability.name}: $summary")
+        }
+    }
+
     private fun launchLoop(initialTask: AgentTask, forcedAction: AgentAction.Device? = null) {
         stopCurrentJobOnly()
         activeJob = scope.launch {

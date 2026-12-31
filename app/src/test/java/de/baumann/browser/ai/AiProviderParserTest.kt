@@ -93,4 +93,15 @@ class AiProviderParserTest {
         assertTrue(turn.isComplete)
         assertEquals("Found 3 matching articles.", turn.completionSummary)
     }
+
+    @Test
+    fun formatHttpError_safetyScreening503_returnsActionableGuidance() {
+        val msg = client.formatHttpError(
+            503,
+            """{"error":{"message":"content safety screening is temporarily unavailable"}}"""
+        )
+        assertTrue(msg.contains("HTTP 503"))
+        assertTrue(msg.contains("NVIDIA NIM"))
+        assertTrue(msg.contains("Visual Grounding"))
+    }
 }
