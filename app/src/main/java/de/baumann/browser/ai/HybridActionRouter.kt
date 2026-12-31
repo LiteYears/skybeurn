@@ -3,25 +3,30 @@ package de.baumann.browser.ai
 import de.baumann.browser.ai.shizuku.ShizukuConnection
 
 /**
- * Routes a planned action to the narrowest execution surface.
- * Browser actions stay in WebView/DOM. Android actions are rejected unless
- * Shizuku permission is currently granted and the action is allow-listed.
+ * Routes each planned action to the narrowest execution surface.
+ * Device actions require a live, user-authorized Shizuku Binder and an
+ * explicit confirmation when marked consequential.
  */
 class HybridActionRouter(
     private val shizuku: ShizukuConnection,
     private val browserExecutor: BrowserActionExecutor,
     private val deviceExecutor: DeviceActionExecutor
 ) {
-    suspend fun execute(action: AgentAction): ActionResult {
+    suspend fun execute(
+        action: AgentAction,
+        userConfirmed: Boolean = false
+    ): ActionResult {
         return when (action) {
             is AgentAction.Browser -> browserExecutor.execute(action)
             is AgentAction.Device -> {
                 if (!action.requiresShizuku) {
                     ActionResult.Rejected("Device action is not marked for Shizuku routing")
-                } else if (!shizuku.hasGrantedAccess()) {
-                    ActionResult.NeedsShizukuPermission
                 } else if (!DeviceCapabilityPolicy.isAllowed(action.capability)) {
                     ActionResult.Rejected("Device capability is not allow-listed")
+                } else if (action.requiresUserConfirmation && !userConfirmed) {
+                    ActionResult.NeedsUserConfirmation
+                } else if (!shizuku.hasGrantedAccess()) {
+                    ActionResult.NeedsShizukuPermission
                 } else {
                     deviceExecutor.execute(action)
                 }
@@ -31,13 +36,28 @@ class HybridActionRouter(
 }
 
 sealed interface AgentAction {
-    data class Browser(val operation: String, val arguments: Map<String, String>) : AgentAction
+    data class Browser(
+        val operation: BrowserOperation,
+        val arguments: Map<String, String> = emptyMap()
+    ) : AgentAction
+
     data class Device(
         val capability: DeviceCapability,
         val arguments: Map<String, String> = emptyMap(),
         val requiresShizuku: Boolean = true,
         val requiresUserConfirmation: Boolean = false
     ) : AgentAction
+}
+
+enum class BrowserOperation {
+    NAVIGATE,
+    READ_PAGE,
+    CLICK_ELEMENT,
+    FILL_FIELD,
+    SCROLL,
+    SWITCH_TAB,
+    CLOSE_TAB,
+    CAPTURE_SCREENSHOT
 }
 
 enum class DeviceCapability {
