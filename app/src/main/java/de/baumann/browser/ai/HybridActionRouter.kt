@@ -23,7 +23,7 @@ class HybridActionRouter(
                     ActionResult.Rejected("Device action is not marked for Shizuku routing")
                 } else if (!DeviceCapabilityPolicy.isAllowed(action.capability)) {
                     ActionResult.Rejected("Device capability is not allow-listed")
-                } else if (action.requiresUserConfirmation && !userConfirmed) {
+                } else if ((action.requiresUserConfirmation || DeviceCapabilityPolicy.requiresConfirmation(action.capability)) && !userConfirmed) {
                     ActionResult.NeedsUserConfirmation
                 } else if (!shizuku.hasGrantedAccess()) {
                     ActionResult.NeedsShizukuPermission
@@ -94,4 +94,10 @@ object DeviceCapabilityPolicy {
     )
 
     fun isAllowed(capability: DeviceCapability): Boolean = capability in allowed
+
+    // Confirmation is enforced locally; the model cannot disable this policy.
+    fun requiresConfirmation(capability: DeviceCapability): Boolean = when (capability) {
+        DeviceCapability.CHANGE_APPROVED_SETTING -> true
+        else -> false
+    }
 }
