@@ -281,7 +281,8 @@ data class PlannedTurn(
     val isComplete: Boolean = false,
     val completionSummary: String = "",
     val needsUserInput: Boolean = false,
-    val questionToUser: String = ""
+    val questionToUser: String = "",
+    val needsToolNudge: Boolean = false
 )
 
 data class TabSummary(

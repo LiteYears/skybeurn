@@ -54,6 +54,7 @@ class AgentCursorView @JvmOverloads constructor(
     private var activeMoveAnimator: ValueAnimator? = null
     private var activeRippleAnimator: ValueAnimator? = null
     private var activeFadeAnimator: ValueAnimator? = null
+    private var pendingHideRunnable: Runnable? = null
 
     private val dp = resources.displayMetrics.density
 
@@ -225,6 +226,8 @@ class AgentCursorView @JvmOverloads constructor(
         durationOverrideMs: Long? = null
     ) = withContext(Dispatchers.Main.immediate) {
         if (width <= 0 || height <= 0) return@withContext
+        pendingHideRunnable?.let { removeCallbacks(it) }
+        pendingHideRunnable = null
         activeFadeAnimator?.cancel()
         activeMoveAnimator?.cancel()
 
@@ -365,13 +368,25 @@ class AgentCursorView @JvmOverloads constructor(
 
     fun updateLabel(label: String) {
         post {
+            pendingHideRunnable?.let { removeCallbacks(it) }
+            pendingHideRunnable = null
+            activeFadeAnimator?.cancel()
+            if (width > 0 && height > 0 && (cursorX < 0f || cursorY < 0f)) {
+                cursorX = width * 0.5f
+                cursorY = height * 0.55f
+            }
+            if (cursorAlpha < 0.85f && width > 0 && height > 0) {
+                cursorAlpha = 1f
+            }
             labelText = label
             invalidate()
         }
     }
 
     fun hideSmoothly(delayMs: Long = 900L) {
-        postDelayed({
+        pendingHideRunnable?.let { removeCallbacks(it) }
+        val r = Runnable {
+            pendingHideRunnable = null
             activeFadeAnimator?.cancel()
             activeFadeAnimator = ValueAnimator.ofFloat(cursorAlpha, 0f).apply {
                 duration = 320L
@@ -382,11 +397,15 @@ class AgentCursorView @JvmOverloads constructor(
                 }
                 start()
             }
-        }, delayMs)
+        }
+        pendingHideRunnable = r
+        postDelayed(r, delayMs)
     }
 
     fun hideImmediately() {
         post {
+            pendingHideRunnable?.let { removeCallbacks(it) }
+            pendingHideRunnable = null
             activeMoveAnimator?.cancel()
             activeRippleAnimator?.cancel()
             activeFadeAnimator?.cancel()

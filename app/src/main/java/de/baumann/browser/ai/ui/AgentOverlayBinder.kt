@@ -34,56 +34,111 @@ class AgentOverlayBinder(
     private var scope: CoroutineScope? = null
     private var pulseAnim: ObjectAnimator? = null
     private var isShown = false
+    private var lastStatus: TaskStatus? = null
+    private var lastLabel: String? = null
+    private var lastStepBadge: String? = null
+    private var lastDotColor: Int = 0
+    private var lastPauseRes: Int = 0
+    private var lastPauseVisible: Boolean = true
+    private var dismissedTerminalTaskId: String? = null
 
     fun start() {
         stop()
+        // Re-sync actual view visibility so pause/resume never leaves isShown stale.
+        isShown = pillRoot.visibility == View.VISIBLE && pillRoot.alpha > 0.5f
+        lastStatus = null
+        lastLabel = null
+        lastStepBadge = null
+        lastDotColor = 0
+        lastPauseRes = 0
+        lastPauseVisible = true
+
         pillRoot.setOnClickListener { onOpenAgent() }
         pauseBtn.setOnClickListener {
             val status = runner.uiState.value.status
-            if (status == TaskStatus.PAUSED || status == TaskStatus.AWAITING_SHIZUKU) {
-                runner.resumeTask()
-            } else {
-                runner.pauseTask()
+            when (status) {
+                TaskStatus.PAUSED, TaskStatus.AWAITING_SHIZUKU -> runner.resumeTask()
+                TaskStatus.FAILED -> runner.retryLastStep()
+                else -> runner.pauseTask()
             }
         }
-        stopBtn.setOnClickListener { runner.stopTask() }
+        stopBtn.setOnClickListener {
+            val task = runner.uiState.value.task
+            val status = runner.uiState.value.status
+            if (status == TaskStatus.COMPLETED || status == TaskStatus.FAILED || status == TaskStatus.CANCELLED) {
+                dismissedTerminalTaskId = task?.id
+                animateVisibility(false)
+                stopPulse()
+            } else {
+                runner.stopTask()
+            }
+        }
 
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         scope = s
         s.launch {
             runner.uiState.collect { state ->
+                val task = state.task
                 val status = state.status
-                val visible = status.isActive || status == TaskStatus.PAUSED
+                val isTerminalDismissed = task != null &&
+                    (status == TaskStatus.COMPLETED || status == TaskStatus.FAILED) &&
+                    task.id == dismissedTerminalTaskId
+                if (status.isActive || status == TaskStatus.PAUSED) {
+                    dismissedTerminalTaskId = null
+                }
+
+                val visible = !isTerminalDismissed && (
+                    status.isActive ||
+                    status == TaskStatus.PAUSED ||
+                    status == TaskStatus.FAILED ||
+                    status == TaskStatus.COMPLETED
+                )
                 animateVisibility(visible)
                 if (!visible) {
                     stopPulse()
+                    lastStatus = status
                     return@collect
                 }
 
-                val stepCount = state.task?.steps?.size ?: 0
-                val maxSteps = state.task?.maxSteps ?: state.config.maxSteps
-                val lastAction = state.task?.steps?.lastOrNull()?.actionName
+                val stepCount = task?.steps?.size ?: 0
+                val maxSteps = task?.maxSteps ?: state.config.maxSteps
+                val lastAction = task?.steps?.lastOrNull()?.actionName
                     ?.lowercase()?.replace('_', ' ')
 
-                stepBadge.text = if (maxSteps > 0) "$stepCount/$maxSteps" else "#$stepCount"
-                label.text = when (status) {
+                val nextBadge = if (maxSteps > 0) "$stepCount/$maxSteps" else "#$stepCount"
+                val nextLabel = state.transientStatus?.takeIf { it.isNotBlank() } ?: when (status) {
                     TaskStatus.PLANNING -> "Planning…"
                     TaskStatus.RUNNING -> lastAction?.replaceFirstChar { it.uppercase() } ?: "Running…"
                     TaskStatus.AWAITING_APPROVAL -> "Needs approval"
                     TaskStatus.AWAITING_SHIZUKU -> "Needs Shizuku"
                     TaskStatus.PAUSED -> "Paused"
+                    TaskStatus.FAILED -> "Failed — retry?"
+                    TaskStatus.COMPLETED -> "Done"
                     else -> "SkyBrowser AI"
                 }
 
-                val dotColor = when (status) {
+                val nextDotColor = when (status) {
                     TaskStatus.PLANNING -> Color.parseColor("#0070F3")
-                    TaskStatus.RUNNING -> Color.parseColor("#29BC9B")
+                    TaskStatus.RUNNING, TaskStatus.COMPLETED -> Color.parseColor("#29BC9B")
                     TaskStatus.AWAITING_APPROVAL,
                     TaskStatus.AWAITING_SHIZUKU,
                     TaskStatus.PAUSED -> Color.parseColor("#F5A623")
+                    TaskStatus.FAILED -> Color.parseColor("#FF4D4D")
                     else -> Color.parseColor("#EDEDED")
                 }
-                dot.backgroundTintList = ColorStateList.valueOf(dotColor)
+
+                if (nextBadge != lastStepBadge) {
+                    stepBadge.text = nextBadge
+                    lastStepBadge = nextBadge
+                }
+                if (nextLabel != lastLabel) {
+                    label.text = nextLabel
+                    lastLabel = nextLabel
+                }
+                if (nextDotColor != lastDotColor) {
+                    dot.backgroundTintList = ColorStateList.valueOf(nextDotColor)
+                    lastDotColor = nextDotColor
+                }
 
                 if (status == TaskStatus.PLANNING || status == TaskStatus.RUNNING) {
                     startPulse()
@@ -91,24 +146,52 @@ class AgentOverlayBinder(
                     stopPulse()
                 }
 
-                pauseBtn.setImageResource(
-                    if (status == TaskStatus.PAUSED || status == TaskStatus.AWAITING_SHIZUKU) {
-                        R.drawable.ic_play
-                    } else {
-                        R.drawable.ic_pause
-                    }
-                )
+                val nextPauseVisible = status != TaskStatus.COMPLETED
+                if (nextPauseVisible != lastPauseVisible) {
+                    pauseBtn.visibility = if (nextPauseVisible) View.VISIBLE else View.GONE
+                    lastPauseVisible = nextPauseVisible
+                }
+                val nextPauseRes = if (
+                    status == TaskStatus.PAUSED ||
+                    status == TaskStatus.AWAITING_SHIZUKU ||
+                    status == TaskStatus.FAILED
+                ) {
+                    R.drawable.ic_play
+                } else {
+                    R.drawable.ic_pause
+                }
+                if (nextPauseRes != lastPauseRes) {
+                    pauseBtn.setImageResource(nextPauseRes)
+                    lastPauseRes = nextPauseRes
+                }
+                lastStatus = status
             }
         }
     }
 
     private fun animateVisibility(show: Boolean) {
-        if (show == isShown) return
+        if (show == isShown) {
+            // Defend against a cancelled/interrupted prior animation leaving alpha/visibility wrong.
+            if (show && (pillRoot.visibility != View.VISIBLE || pillRoot.alpha < 0.99f)) {
+                pillRoot.animate().cancel()
+                pillRoot.visibility = View.VISIBLE
+                pillRoot.alpha = 1f
+                pillRoot.translationY = 0f
+            } else if (!show && pillRoot.visibility != View.GONE) {
+                pillRoot.animate().cancel()
+                pillRoot.visibility = View.GONE
+                pillRoot.alpha = 0f
+            }
+            return
+        }
         isShown = show
+        pillRoot.animate().cancel()
         if (show) {
-            pillRoot.alpha = 0f
-            pillRoot.translationY = -24f
-            pillRoot.visibility = View.VISIBLE
+            if (pillRoot.visibility != View.VISIBLE) {
+                pillRoot.alpha = 0f
+                pillRoot.translationY = -24f
+                pillRoot.visibility = View.VISIBLE
+            }
             pillRoot.animate()
                 .alpha(1f)
                 .translationY(0f)
@@ -143,6 +226,7 @@ class AgentOverlayBinder(
     }
 
     fun stop() {
+        pillRoot.animate().cancel()
         stopPulse()
         scope?.cancel()
         scope = null

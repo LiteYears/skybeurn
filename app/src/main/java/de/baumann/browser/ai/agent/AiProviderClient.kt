@@ -26,8 +26,9 @@ import java.util.concurrent.TimeUnit
 class AiProviderClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -120,6 +121,7 @@ class AiProviderClient(
                 val err = callResult.exceptionOrNull()!!
                 lastError = err
                 val isTransientHttp = err is HttpApiException && err.code in setOf(429, 502, 503, 504)
+                val isTransientNetwork = err is java.io.IOException
                 val isSafetyOutage = err is HttpApiException &&
                     err.code == 503 &&
                     err.rawMessage.contains("content safety screening", ignoreCase = true)
@@ -133,7 +135,7 @@ class AiProviderClient(
                     continue
                 }
 
-                if (isTransientHttp && attempt < maxRetries) {
+                if ((isTransientHttp || isTransientNetwork) && attempt < maxRetries) {
                     val backoffMs = if (attempt == 0) 1200L else 2500L
                     attempt++
                     kotlinx.coroutines.delay(backoffMs)
@@ -207,8 +209,9 @@ class AiProviderClient(
         onStreamDelta: (String) -> Unit
     ): PlannedTurn {
         val contentBuf = StringBuilder()
-        var toolName = ""
-        val toolArgsBuf = StringBuilder()
+        val reasoningBuf = StringBuilder()
+        val toolNames = linkedMapOf<Int, StringBuilder>()
+        val toolArgs = linkedMapOf<Int, StringBuilder>()
 
         reader.forEachLine { line ->
             val trimmed = line.trim()
@@ -220,6 +223,12 @@ class AiProviderClient(
             val choice = chunk.optJSONArray("choices")?.optJSONObject(0) ?: return@forEachLine
             val delta = choice.optJSONObject("delta") ?: return@forEachLine
 
+            val reasoningPiece = delta.optString("reasoning_content", "")
+            if (reasoningPiece.isNotEmpty() && reasoningPiece != "null") {
+                reasoningBuf.append(reasoningPiece)
+                onStreamDelta(reasoningPiece)
+            }
+
             val textPiece = delta.optString("content", "")
             if (textPiece.isNotEmpty() && textPiece != "null") {
                 contentBuf.append(textPiece)
@@ -227,24 +236,34 @@ class AiProviderClient(
             }
 
             val tcArr = delta.optJSONArray("tool_calls")
-            if (tcArr != null && tcArr.length() > 0) {
-                val tc = tcArr.optJSONObject(0)
-                val fn = tc?.optJSONObject("function")
-                val namePart = fn?.optString("name", "").orEmpty()
-                if (namePart.isNotEmpty() && namePart != "null") {
-                    toolName = namePart
-                }
-                val argPart = fn?.optString("arguments", "").orEmpty()
-                if (argPart.isNotEmpty() && argPart != "null") {
-                    toolArgsBuf.append(argPart)
+            if (tcArr != null) {
+                for (i in 0 until tcArr.length()) {
+                    val tc = tcArr.optJSONObject(i) ?: continue
+                    val idx = tc.optInt("index", i)
+                    val fn = tc.optJSONObject("function") ?: continue
+                    val namePart = fn.optString("name", "")
+                    if (namePart.isNotEmpty() && namePart != "null") {
+                        toolNames.getOrPut(idx) { StringBuilder() }.append(namePart)
+                    }
+                    val argPart = fn.optString("arguments", "")
+                    if (argPart.isNotEmpty() && argPart != "null") {
+                        toolArgs.getOrPut(idx) { StringBuilder() }.append(argPart)
+                    }
                 }
             }
         }
 
+        val firstIndex = toolNames.entries.firstOrNull { it.value.isNotBlank() }?.key
+        val resolvedName = firstIndex?.let { toolNames[it]?.toString()?.trim() }.orEmpty()
+        val resolvedArgs = firstIndex?.let { toolArgs[it]?.toString()?.trim() }.orEmpty()
+        val combinedContent = contentBuf.toString().trim()
+        val resolvedThought = combinedContent.ifBlank { reasoningBuf.toString().trim() }
+
         return buildPlannedTurn(
-            contentText = contentBuf.toString().trim(),
-            toolName = toolName.trim(),
-            toolArgsJson = toolArgsBuf.toString().trim()
+            contentText = combinedContent,
+            toolName = resolvedName,
+            toolArgsJson = resolvedArgs,
+            thoughtOverride = resolvedThought
         )
     }
 
@@ -254,6 +273,7 @@ class AiProviderClient(
             ?: throw IllegalStateException("No choices returned by AI endpoint")
         val message = choice.optJSONObject("message") ?: JSONObject()
         val contentText = message.optString("content", "").let { if (it == "null") "" else it.trim() }
+        val reasoningText = message.optString("reasoning_content", "").let { if (it == "null") "" else it.trim() }
 
         val toolCalls = message.optJSONArray("tool_calls")
         val firstCall = if (toolCalls != null && toolCalls.length() > 0) toolCalls.optJSONObject(0) else null
@@ -261,20 +281,29 @@ class AiProviderClient(
         val toolName = fn?.optString("name", "")?.trim().orEmpty()
         val toolArgsJson = fn?.optString("arguments", "")?.trim().orEmpty()
 
-        return buildPlannedTurn(contentText, toolName, toolArgsJson)
+        return buildPlannedTurn(
+            contentText = contentText,
+            toolName = toolName,
+            toolArgsJson = toolArgsJson,
+            thoughtOverride = contentText.ifBlank { reasoningText }
+        )
     }
 
     internal fun buildPlannedTurn(
         contentText: String,
         toolName: String,
-        toolArgsJson: String
+        toolArgsJson: String,
+        thoughtOverride: String = contentText
     ): PlannedTurn {
         if (toolName.isBlank()) {
+            // Never assume a task is finished just because the model emitted plain text.
+            // Ask the runner to nudge the model to emit an explicit tool call (or complete_task).
             return PlannedTurn(
-                thought = contentText,
+                thought = thoughtOverride,
                 assistantMessage = contentText,
-                isComplete = contentText.isNotBlank(),
-                completionSummary = contentText
+                isComplete = false,
+                completionSummary = "",
+                needsToolNudge = true
             )
         }
 
@@ -292,29 +321,29 @@ class AiProviderClient(
 
         return when (toolName) {
             "complete_task" -> PlannedTurn(
-                thought = contentText,
+                thought = thoughtOverride,
                 isComplete = true,
-                completionSummary = argsMap["summary"].orEmpty().ifBlank { contentText.ifBlank { "Task completed." } }
+                completionSummary = argsMap["summary"].orEmpty().ifBlank { thoughtOverride.ifBlank { "Task completed." } }
             )
             "ask_user" -> PlannedTurn(
-                thought = contentText,
+                thought = thoughtOverride,
                 needsUserInput = true,
-                questionToUser = argsMap["question"].orEmpty().ifBlank { contentText.ifBlank { "How would you like to proceed?" } }
+                questionToUser = argsMap["question"].orEmpty().ifBlank { thoughtOverride.ifBlank { "How would you like to proceed?" } }
             )
             else -> {
                 val action = mapToolToAction(toolName, argsMap)
                 if (action != null) {
                     PlannedTurn(
-                        thought = contentText,
+                        thought = thoughtOverride,
                         assistantMessage = contentText,
                         action = action
                     )
                 } else {
                     PlannedTurn(
-                        thought = contentText,
+                        thought = thoughtOverride,
                         assistantMessage = "Unsupported tool requested: $toolName",
-                        isComplete = true,
-                        completionSummary = "Stopped because the model requested unsupported tool '$toolName'."
+                        isComplete = false,
+                        needsToolNudge = true
                     )
                 }
             }

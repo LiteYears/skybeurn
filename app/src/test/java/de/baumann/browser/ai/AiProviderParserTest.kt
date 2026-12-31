@@ -104,4 +104,86 @@ class AiProviderParserTest {
         assertTrue(msg.contains("NVIDIA NIM"))
         assertTrue(msg.contains("Visual Grounding"))
     }
+
+    @Test
+    fun buildPlannedTurn_plainTextWithoutToolCall_requestsToolNudgeInsteadOfCompleting() {
+        val turn = client.buildPlannedTurn(
+            contentText = "Let me check the login button next.",
+            toolName = "",
+            toolArgsJson = ""
+        )
+        assertFalse(turn.isComplete)
+        assertTrue(turn.needsToolNudge)
+        assertEquals("", turn.completionSummary)
+        assertEquals("Let me check the login button next.", turn.thought)
+    }
+
+    @Test
+    fun parseSseStream_tracksToolCallsByIndexAndStreamsReasoningContent() {
+        val sse = """
+            data: {"choices":[{"delta":{"reasoning_content":"Need to click "}}]}
+            data: {"choices":[{"delta":{"reasoning_content":"Sign In."}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"click_at","arguments":"{\"x\":0.8,"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"scroll","arguments":"{\"direction\":\"down\"}"}}]}}]}
+            data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"y\":0.1}"}}]}}]}
+            data: [DONE]
+        """.trimIndent()
+
+        val deltas = StringBuilder()
+        val turn = client.parseSseStream(BufferedReader(StringReader(sse))) { deltas.append(it) }
+
+        assertEquals("Need to click Sign In.", deltas.toString())
+        assertEquals("Need to click Sign In.", turn.thought)
+        assertFalse(turn.isComplete)
+        assertFalse(turn.needsToolNudge)
+        val action = turn.action as AgentAction.Browser
+        assertEquals(BrowserOperation.CLICK_AT, action.operation)
+        assertEquals("0.8", action.arguments["x"])
+        assertEquals("0.1", action.arguments["y"])
+    }
+
+    @Test
+    fun isSevereScrollLoopCheck_allowsProgressiveLongPageScrolls_andCatchesStuckScrolls() {
+        val progressive = (0 until 8).map { i ->
+            val from = i * 600
+            val to = from + 600
+            de.baumann.browser.ai.model.AgentStep(
+                index = i + 1,
+                surface = de.baumann.browser.ai.model.ActionSurface.BROWSER,
+                actionName = "SCROLL",
+                arguments = mapOf("direction" to "down"),
+                resultSummary = "Scrolled down (y: $from -> $to)",
+                verificationStatus = de.baumann.browser.ai.model.VerificationStatus.VERIFIED,
+                verificationDetail = "scrollY $from -> $to (max=6000)"
+            )
+        }
+        assertFalse(de.baumann.browser.ai.runtime.AgentTaskRunner.isSevereScrollLoopCheck(progressive))
+
+        val stuck = (0 until 8).map { i ->
+            de.baumann.browser.ai.model.AgentStep(
+                index = i + 1,
+                surface = de.baumann.browser.ai.model.ActionSurface.BROWSER,
+                actionName = "SCROLL",
+                arguments = mapOf("direction" to "down"),
+                resultSummary = "Scrolled down (y: 1200 -> 1205)",
+                verificationStatus = de.baumann.browser.ai.model.VerificationStatus.FAILED,
+                verificationDetail = "scrollY 1200 -> 1205 (max=1205)"
+            )
+        }
+        assertTrue(de.baumann.browser.ai.runtime.AgentTaskRunner.isSevereScrollLoopCheck(stuck))
+
+        val oscillating = listOf(0 to 500, 500 to 0, 0 to 500, 500 to 0, 0 to 500, 500 to 0, 0 to 500, 500 to 0)
+            .mapIndexed { i, (from, to) ->
+                de.baumann.browser.ai.model.AgentStep(
+                    index = i + 1,
+                    surface = de.baumann.browser.ai.model.ActionSurface.BROWSER,
+                    actionName = "SCROLL",
+                    arguments = mapOf("direction" to if (i % 2 == 0) "down" else "up"),
+                    resultSummary = "Scrolled (y: $from -> $to)",
+                    verificationStatus = de.baumann.browser.ai.model.VerificationStatus.VERIFIED,
+                    verificationDetail = "scrollY $from -> $to (max=2000)"
+                )
+            }
+        assertTrue(de.baumann.browser.ai.runtime.AgentTaskRunner.isSevereScrollLoopCheck(oscillating))
+    }
 }

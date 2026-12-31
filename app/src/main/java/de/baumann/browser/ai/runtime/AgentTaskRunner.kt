@@ -55,7 +55,8 @@ class AgentTaskRunner(private val appContext: Context) {
         val shizukuLabel: String = "Unavailable",
         val shizukuUid: Int = -1,
         val pendingApproval: PendingApproval? = null,
-        val isTestingConnection: Boolean = false
+        val isTestingConnection: Boolean = false,
+        val transientStatus: String? = null
     ) {
         val status: TaskStatus get() = task?.status ?: TaskStatus.IDLE
         val isBusy: Boolean get() = status == TaskStatus.PLANNING || status == TaskStatus.RUNNING
@@ -139,6 +140,19 @@ class AgentTaskRunner(private val appContext: Context) {
 
     fun attachCursorController(controller: de.baumann.browser.ai.ui.CursorController) {
         cursorController = controller
+        val state = _uiState.value
+        val status = state.status
+        if (state.config.showLiveCursor && (status.isActive || status == TaskStatus.PAUSED)) {
+            val label = state.transientStatus ?: when (status) {
+                TaskStatus.PLANNING -> "Thinking…"
+                TaskStatus.RUNNING -> "Working…"
+                TaskStatus.AWAITING_APPROVAL -> "Approval needed"
+                TaskStatus.AWAITING_SHIZUKU -> "Needs Shizuku"
+                TaskStatus.PAUSED -> "Paused"
+                else -> "Ready"
+            }
+            controller.setStatusLabel(label)
+        }
     }
 
     fun detachCursorController(controller: de.baumann.browser.ai.ui.CursorController) {
@@ -193,6 +207,7 @@ class AgentTaskRunner(private val appContext: Context) {
         stopCurrentJobOnly()
         pausedFlag = false
         approvedActionOnce = null
+        _uiState.update { it.copy(transientStatus = null, pendingApproval = null, streamingThought = "") }
 
         val task = AgentTask(
             goal = goal,
@@ -201,13 +216,19 @@ class AgentTaskRunner(private val appContext: Context) {
             maxRetriesPerStep = config.maxRetriesPerStep
         )
         updateTask(task)
+        if (config.showLiveCursor) {
+            cursorController?.setStatusLabel("Working…")
+        }
         log("INFO", "Task", "Started goal: $goal")
         launchLoop(task)
     }
 
     fun pauseTask() {
         pausedFlag = true
-        cursorController?.hide()
+        _uiState.update { it.copy(transientStatus = null) }
+        if (_uiState.value.config.showLiveCursor) {
+            cursorController?.setStatusLabel("Paused")
+        }
         val current = _uiState.value.task ?: return
         if (current.status.isActive) {
             val paused = current.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
@@ -221,8 +242,12 @@ class AgentTaskRunner(private val appContext: Context) {
         val current = _uiState.value.task ?: return
         if (current.status != TaskStatus.PAUSED && current.status != TaskStatus.AWAITING_SHIZUKU) return
         pausedFlag = false
+        _uiState.update { it.copy(transientStatus = null) }
         val resumed = current.copy(status = TaskStatus.PLANNING, updatedAt = System.currentTimeMillis())
         updateTask(resumed)
+        if (_uiState.value.config.showLiveCursor) {
+            cursorController?.setStatusLabel("Working…")
+        }
         log("INFO", "Task", "Resumed by user")
         launchLoop(resumed)
     }
@@ -232,7 +257,7 @@ class AgentTaskRunner(private val appContext: Context) {
         approvedActionOnce = null
         cursorController?.hide(immediately = true)
         stopCurrentJobOnly()
-        _uiState.update { it.copy(pendingApproval = null, streamingThought = "") }
+        _uiState.update { it.copy(pendingApproval = null, streamingThought = "", transientStatus = null) }
         val current = _uiState.value.task
         if (current != null && (current.status.isActive || current.status == TaskStatus.PAUSED)) {
             val cancelled = current.copy(
@@ -251,7 +276,7 @@ class AgentTaskRunner(private val appContext: Context) {
         val pending = _uiState.value.pendingApproval ?: return
         val current = _uiState.value.task ?: return
         approvedActionOnce = pending.action
-        _uiState.update { it.copy(pendingApproval = null) }
+        _uiState.update { it.copy(pendingApproval = null, transientStatus = null) }
         log("INFO", "Policy", "User approved once: ${pending.action.capability}")
         launchLoop(current.copy(status = TaskStatus.RUNNING, updatedAt = System.currentTimeMillis()), forcedAction = pending.action)
     }
@@ -260,7 +285,7 @@ class AgentTaskRunner(private val appContext: Context) {
         val pending = _uiState.value.pendingApproval ?: return
         val current = _uiState.value.task ?: return
         approvedActionOnce = null
-        _uiState.update { it.copy(pendingApproval = null) }
+        _uiState.update { it.copy(pendingApproval = null, transientStatus = null) }
         val step = AgentStep(
             index = pending.stepIndex,
             surface = ActionSurface.DEVICE,
@@ -276,6 +301,9 @@ class AgentTaskRunner(private val appContext: Context) {
             updatedAt = System.currentTimeMillis()
         )
         updateTask(updated)
+        if (_uiState.value.config.showLiveCursor) {
+            cursorController?.setStatusLabel("Paused")
+        }
         addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Denied ${pending.action.capability.name}. Task paused."))
         log("WARN", "Policy", "User denied ${pending.action.capability}")
         updateNotification(updated)
@@ -285,8 +313,12 @@ class AgentTaskRunner(private val appContext: Context) {
         val current = _uiState.value.task ?: return
         if (current.status == TaskStatus.FAILED || current.status == TaskStatus.PAUSED) {
             pausedFlag = false
+            _uiState.update { it.copy(transientStatus = null) }
             val next = current.copy(status = TaskStatus.PLANNING, lastError = null, updatedAt = System.currentTimeMillis())
             updateTask(next)
+            if (_uiState.value.config.showLiveCursor) {
+                cursorController?.setStatusLabel("Working…")
+            }
             log("INFO", "Task", "Retrying task from step #${current.steps.size + 1}")
             launchLoop(next)
         }
@@ -294,6 +326,7 @@ class AgentTaskRunner(private val appContext: Context) {
 
     fun clearHistory() {
         stopCurrentJobOnly()
+        cursorController?.hide(immediately = true)
         AgentForegroundService.hide(appContext)
         checkpointStore.clear()
         _uiState.update {
@@ -301,6 +334,7 @@ class AgentTaskRunner(private val appContext: Context) {
                 task = null,
                 pendingApproval = null,
                 streamingThought = "",
+                transientStatus = null,
                 messages = listOf(
                     ChatMessage(role = MessageRole.SYSTEM, text = "History cleared. Ready for a new task.")
                 )
@@ -377,6 +411,10 @@ class AgentTaskRunner(private val appContext: Context) {
         activeJob = scope.launch {
             var task = initialTask
             var pendingForced: AgentAction.Device? = forcedAction
+            var consecutivePlanErrorCount = 0
+            var consecutiveNoToolCount = 0
+            var nudgeWarning: String? = null
+            val retryBackoffsMs = longArrayOf(1500L, 3000L, 5000L)
 
             try {
                 while (!pausedFlag && (task.maxSteps <= 0 || task.steps.size < task.maxSteps)) {
@@ -412,6 +450,9 @@ class AgentTaskRunner(private val appContext: Context) {
                         plannedAction = pendingForced
                         pendingForced = null
                         stepThought = "Executing user-approved device action."
+                        consecutivePlanErrorCount = 0
+                        consecutiveNoToolCount = 0
+                        nudgeWarning = null
                     } else {
                         val screenshotUrl = if (config.enableVisionGrounding) {
                             visionEngine.captureAnnotatedScreenshot(
@@ -422,8 +463,13 @@ class AgentTaskRunner(private val appContext: Context) {
                             )?.dataUrl
                         } else null
 
-                        val loopWarning = detectLoopWarning(task.steps)
+                        val loopWarning = listOfNotNull(
+                            detectLoopWarning(task.steps),
+                            nudgeWarning
+                        ).joinToString("\n").ifBlank { null }
+
                         if (isSevereScrollLoop(task.steps)) {
+                            _uiState.update { it.copy(transientStatus = null) }
                             val paused = task.copy(
                                 status = TaskStatus.PAUSED,
                                 lastError = "Paused to prevent repeating the same scroll loop.",
@@ -433,18 +479,22 @@ class AgentTaskRunner(private val appContext: Context) {
                             addMessage(
                                 ChatMessage(
                                     role = MessageRole.SYSTEM,
-                                    text = "Paused automatically: repeated scroll loop detected without new progress. " +
-                                        "Try specifying the exact URL (e.g., https://huggingface.co/join) or tapping Resume after navigating."
+                                    text = "Paused automatically: repeated scroll loop detected without page movement. " +
+                                        "Try specifying the exact URL or tapping Resume after navigating."
                                 )
                             )
-                            cursorController?.hide()
-                            log("WARN", "LoopGuard", "Paused task after repeated scroll oscillation")
-                            AgentForegroundService.hide(appContext)
+                            if (config.showLiveCursor) {
+                                cursorController?.setStatusLabel("Paused")
+                            }
+                            log("WARN", "LoopGuard", "Paused task after 8 consecutive no-progress/oscillating scrolls")
+                            updateNotification(paused, actionLabel = "Paused: stuck scrolling")
                             return@launch
                         }
 
                         _uiState.update { it.copy(streamingThought = "") }
-                        cursorController?.setStatusLabel("Thinking…")
+                        if (config.showLiveCursor) {
+                            cursorController?.setStatusLabel("Thinking…")
+                        }
                         val turnResult = aiClient.planNextTurn(
                             config = config,
                             goal = task.goal,
@@ -460,22 +510,46 @@ class AgentTaskRunner(private val appContext: Context) {
                         )
                         _uiState.update { it.copy(streamingThought = "") }
 
-                        val turn = turnResult.getOrElse { err ->
+                        if (turnResult.isFailure) {
+                            val err = turnResult.exceptionOrNull()
+                            val reason = err?.message ?: "AI request failed"
+                            if (consecutivePlanErrorCount < retryBackoffsMs.size && !pausedFlag) {
+                                val waitMs = retryBackoffsMs[consecutivePlanErrorCount]
+                                consecutivePlanErrorCount++
+                                val retryLabel = "Retrying ($consecutivePlanErrorCount/${retryBackoffsMs.size})…"
+                                _uiState.update { it.copy(transientStatus = retryLabel) }
+                                if (config.showLiveCursor) {
+                                    cursorController?.setStatusLabel(retryLabel)
+                                }
+                                updateNotification(task, actionLabel = retryLabel)
+                                log("WARN", "AI", "Planning error ($consecutivePlanErrorCount/${retryBackoffsMs.size}), retrying in ${waitMs}ms: $reason")
+                                delay(waitMs)
+                                continue
+                            }
+                            _uiState.update { it.copy(transientStatus = null) }
                             val failed = task.copy(
                                 status = TaskStatus.FAILED,
-                                lastError = err.message ?: "AI request failed",
+                                lastError = reason,
                                 updatedAt = System.currentTimeMillis()
                             )
                             updateTask(failed)
                             addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Error: ${failed.lastError}"))
-                            log("ERROR", "AI", "Planning failed: ${failed.lastError}")
-                            cursorController?.hide()
-                            AgentForegroundService.hide(appContext)
+                            log("ERROR", "AI", "Planning failed after retries: ${failed.lastError}")
+                            if (config.showLiveCursor) {
+                                cursorController?.setStatusLabel("Error — retry?")
+                            }
+                            updateNotification(failed.copy(status = TaskStatus.PAUSED), actionLabel = "Error: ${failed.lastError?.take(60)}")
                             return@launch
                         }
+                        val turn = turnResult.getOrThrow()
 
+                        consecutivePlanErrorCount = 0
+                        _uiState.update { it.copy(transientStatus = null) }
                         stepThought = turn.thought
+
                         if (turn.isComplete) {
+                            consecutiveNoToolCount = 0
+                            nudgeWarning = null
                             val summary = turn.completionSummary.ifBlank { "Task completed." }
                             val done = task.copy(
                                 status = TaskStatus.COMPLETED,
@@ -490,19 +564,58 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
                         if (turn.needsUserInput) {
+                            consecutiveNoToolCount = 0
+                            nudgeWarning = null
                             val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
                             updateTask(paused)
                             addMessage(ChatMessage(role = MessageRole.AGENT, text = turn.questionToUser))
+                            if (config.showLiveCursor) {
+                                cursorController?.setStatusLabel("Waiting for you")
+                            }
                             log("INFO", "Task", "Paused awaiting user input")
-                            updateNotification(paused)
+                            updateNotification(paused, actionLabel = turn.questionToUser.take(80))
                             return@launch
                         }
-                        plannedAction = turn.action ?: run {
-                            val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
+                        if (turn.needsToolNudge || turn.action == null) {
+                            if (consecutiveNoToolCount < 3 && !pausedFlag) {
+                                consecutiveNoToolCount++
+                                nudgeWarning = "IMPORTANT: Your previous response contained text without a tool call. " +
+                                    "You MUST call a single tool now to continue toward the goal, " +
+                                    "or call `complete_task` only if the user's goal is 100% finished, " +
+                                    "or call `ask_user` if you truly need input."
+                                val nudgeLabel = "Nudging model ($consecutiveNoToolCount/3)…"
+                                _uiState.update { it.copy(transientStatus = nudgeLabel) }
+                                if (config.showLiveCursor) {
+                                    cursorController?.setStatusLabel(nudgeLabel)
+                                }
+                                log("WARN", "AI", "Model returned text without tool call ($consecutiveNoToolCount/3); nudging")
+                                delay(450L)
+                                continue
+                            }
+                            _uiState.update { it.copy(transientStatus = null) }
+                            val paused = task.copy(
+                                status = TaskStatus.PAUSED,
+                                lastError = "Model returned text without calling a tool 3 times in a row.",
+                                updatedAt = System.currentTimeMillis()
+                            )
                             updateTask(paused)
-                            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "No action returned by model. Task paused."))
+                            val fallbackMsg = turn.thought.takeIf { it.isNotBlank() }?.let { "Model reply: $it\n\n" }.orEmpty()
+                            addMessage(
+                                ChatMessage(
+                                    role = MessageRole.SYSTEM,
+                                    text = "${fallbackMsg}Paused: the model replied without invoking a tool 3 times. Tap Resume to retry."
+                                )
+                            )
+                            if (config.showLiveCursor) {
+                                cursorController?.setStatusLabel("Paused")
+                            }
+                            updateNotification(paused, actionLabel = "Paused: waiting for Resume")
                             return@launch
                         }
+
+                        consecutiveNoToolCount = 0
+                        nudgeWarning = null
+                        plannedAction = turn.action
                     }
 
                     if (pausedFlag) break
@@ -615,10 +728,15 @@ class AgentTaskRunner(private val appContext: Context) {
                 }
 
                 if (pausedFlag) {
+                    _uiState.update { it.copy(transientStatus = null) }
                     val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
                     updateTask(paused)
+                    if (_uiState.value.config.showLiveCursor) {
+                        cursorController?.setStatusLabel("Paused")
+                    }
                     updateNotification(paused)
                 } else if (task.maxSteps > 0 && task.steps.size >= task.maxSteps && task.status.isActive) {
+                    _uiState.update { it.copy(transientStatus = null) }
                     val stopped = task.copy(
                         status = TaskStatus.PAUSED,
                         lastError = "Reached optional step limit (${task.maxSteps}).",
@@ -626,11 +744,15 @@ class AgentTaskRunner(private val appContext: Context) {
                     )
                     updateTask(stopped)
                     addMessage(ChatMessage(role = MessageRole.SYSTEM, text = stopped.lastError!!))
-                    AgentForegroundService.hide(appContext)
+                    if (_uiState.value.config.showLiveCursor) {
+                        cursorController?.setStatusLabel("Paused")
+                    }
+                    updateNotification(stopped, actionLabel = stopped.lastError!!)
                 }
             } catch (_: CancellationException) {
                 // Cancellation handled explicitly by stopTask / new goal.
             } catch (err: Throwable) {
+                _uiState.update { it.copy(transientStatus = null) }
                 val failed = task.copy(
                     status = TaskStatus.FAILED,
                     lastError = err.message ?: "Unexpected runtime error",
@@ -639,7 +761,10 @@ class AgentTaskRunner(private val appContext: Context) {
                 updateTask(failed)
                 addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Runtime error: ${failed.lastError}"))
                 log("ERROR", "Runtime", "Unhandled exception: ${failed.lastError}")
-                AgentForegroundService.hide(appContext)
+                if (_uiState.value.config.showLiveCursor) {
+                    cursorController?.setStatusLabel("Error — retry?")
+                }
+                updateNotification(failed.copy(status = TaskStatus.PAUSED), actionLabel = "Error: ${failed.lastError?.take(60)}")
             }
         }
     }
@@ -720,14 +845,38 @@ class AgentTaskRunner(private val appContext: Context) {
         return null
     }
 
-    internal fun isSevereScrollLoop(steps: List<AgentStep>): Boolean {
-        if (steps.size < 6) return false
-        return steps.takeLast(6).all { it.actionName == "SCROLL" }
-    }
+    internal fun isSevereScrollLoop(steps: List<AgentStep>): Boolean = isSevereScrollLoopCheck(steps)
 
     fun release() {
         cursorController?.hide(immediately = true)
         runCatching { shizukuConnection.unregister() }
         stopCurrentJobOnly()
+    }
+
+    companion object {
+        private val SCROLL_RANGE_REGEX = Regex("""(?:y:|scrollY)\s*(-?\d+)\s*->\s*(-?\d+)""")
+
+        internal fun parseScrollRange(step: AgentStep): Pair<Int, Int>? {
+            val match = SCROLL_RANGE_REGEX.find(step.resultSummary)
+                ?: SCROLL_RANGE_REGEX.find(step.verificationDetail)
+                ?: return null
+            val from = match.groupValues[1].toIntOrNull() ?: return null
+            val to = match.groupValues[2].toIntOrNull() ?: return null
+            return from to to
+        }
+
+        internal fun isSevereScrollLoopCheck(steps: List<AgentStep>): Boolean {
+            if (steps.size < 8) return false
+            val tail = steps.takeLast(8)
+            if (!tail.all { it.actionName == "SCROLL" }) return false
+
+            val ranges = tail.mapNotNull { parseScrollRange(it) }
+            if (ranges.size < 6) {
+                return tail.all { it.verificationStatus != VerificationStatus.VERIFIED }
+            }
+            val stuckCount = ranges.count { (from, to) -> kotlin.math.abs(to - from) < 40 }
+            val uniqueEndBuckets = ranges.map { (_, to) -> to / 80 }.toSet()
+            return stuckCount >= 5 || uniqueEndBuckets.size <= 2
+        }
     }
 }
