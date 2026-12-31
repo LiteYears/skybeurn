@@ -163,12 +163,20 @@ public class NinjaWebView extends WebView implements AlbumController {
         WebSettings webSettings = getSettings();
 
         if(WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webSettings, sp.getBoolean("sp_algo_dark",true));
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(webSettings, sp.getBoolean("sp_algo_dark", false));
         }
 
         if(WebViewFeature.isFeatureSupported(WebViewFeature.WEBVIEW_MEDIA_INTEGRITY_API_STATUS)) {
             WebSettingsCompat.setWebViewMediaIntegrityApiStatus(webSettings, new WebViewMediaIntegrityApiStatusConfig(new WebViewMediaIntegrityApiStatusConfig.Builder(WEBVIEW_MEDIA_INTEGRITY_API_DISABLED)));
         }
+
+        // Smooth hardware-accelerated rendering for modern SPAs, canvas, and AI cursor overlays.
+        setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webSettings.setOffscreenPreRaster(true);
+        webSettings.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING);
+        webSettings.setLoadsImagesAutomatically(true);
+        webSettings.setSaveFormData(false);
 
         addJavascriptInterface(new JavaScriptInterface(context, this), "NinjaWebViewJS");
         String userAgent = getUserAgent(desktopMode);
@@ -181,6 +189,8 @@ public class NinjaWebView extends WebView implements AlbumController {
         webSettings.setDomStorageEnabled(domStorageInherited);
         webSettings.setAllowFileAccess(true);
         webSettings.setAllowContentAccess(true);
+        webSettings.setAllowFileAccessFromFileURLs(false);
+        webSettings.setAllowUniversalAccessFromFileURLs(false);
         webSettings.setCacheMode(WebSettings.LOAD_DEFAULT);
         webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         webSettings.setSupportZoom(true);

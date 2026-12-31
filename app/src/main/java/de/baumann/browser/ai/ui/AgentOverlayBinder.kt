@@ -1,5 +1,9 @@
 package de.baumann.browser.ai.ui
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.view.View
 import android.widget.ImageButton
 import android.widget.TextView
@@ -13,18 +17,23 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Lightweight lifecycle-safe binder keeping the floating SkyBrowser AI live pill
- * inside BrowserActivity synchronized with the AgentTaskRunner state.
+ * Lifecycle-safe binder keeping the floating SkyBrowser AI live pill synchronized
+ * with [AgentTaskRunner] state, including a pulsing status dot, monospace step badge,
+ * and smooth entrance/exit transitions.
  */
 class AgentOverlayBinder(
     private val runner: AgentTaskRunner,
     private val pillRoot: View,
     private val onOpenAgent: () -> Unit
 ) {
+    private val dot: View = pillRoot.findViewById(R.id.sky_pill_dot)
     private val label: TextView = pillRoot.findViewById(R.id.sky_pill_text)
+    private val stepBadge: TextView = pillRoot.findViewById(R.id.sky_pill_step)
     private val pauseBtn: ImageButton = pillRoot.findViewById(R.id.sky_pill_pause)
     private val stopBtn: ImageButton = pillRoot.findViewById(R.id.sky_pill_stop)
     private var scope: CoroutineScope? = null
+    private var pulseAnim: ObjectAnimator? = null
+    private var isShown = false
 
     fun start() {
         stop()
@@ -45,19 +54,43 @@ class AgentOverlayBinder(
             runner.uiState.collect { state ->
                 val status = state.status
                 val visible = status.isActive || status == TaskStatus.PAUSED
-                pillRoot.visibility = if (visible) View.VISIBLE else View.GONE
-                if (!visible) return@collect
+                animateVisibility(visible)
+                if (!visible) {
+                    stopPulse()
+                    return@collect
+                }
 
                 val stepCount = state.task?.steps?.size ?: 0
                 val maxSteps = state.task?.maxSteps ?: state.config.maxSteps
+                val lastAction = state.task?.steps?.lastOrNull()?.actionName
+                    ?.lowercase()?.replace('_', ' ')
+
+                stepBadge.text = "$stepCount/$maxSteps"
                 label.text = when (status) {
-                    TaskStatus.PLANNING -> "AI planning ($stepCount/$maxSteps)…"
-                    TaskStatus.RUNNING -> "AI running step ${stepCount + 1}/$maxSteps…"
-                    TaskStatus.AWAITING_APPROVAL -> "AI needs approval"
-                    TaskStatus.AWAITING_SHIZUKU -> "AI needs Shizuku"
-                    TaskStatus.PAUSED -> "AI paused ($stepCount steps)"
+                    TaskStatus.PLANNING -> "Planning…"
+                    TaskStatus.RUNNING -> lastAction?.replaceFirstChar { it.uppercase() } ?: "Running…"
+                    TaskStatus.AWAITING_APPROVAL -> "Needs approval"
+                    TaskStatus.AWAITING_SHIZUKU -> "Needs Shizuku"
+                    TaskStatus.PAUSED -> "Paused"
                     else -> "SkyBrowser AI"
                 }
+
+                val dotColor = when (status) {
+                    TaskStatus.PLANNING -> Color.parseColor("#0070F3")
+                    TaskStatus.RUNNING -> Color.parseColor("#29BC9B")
+                    TaskStatus.AWAITING_APPROVAL,
+                    TaskStatus.AWAITING_SHIZUKU,
+                    TaskStatus.PAUSED -> Color.parseColor("#F5A623")
+                    else -> Color.parseColor("#EDEDED")
+                }
+                dot.backgroundTintList = ColorStateList.valueOf(dotColor)
+
+                if (status == TaskStatus.PLANNING || status == TaskStatus.RUNNING) {
+                    startPulse()
+                } else {
+                    stopPulse()
+                }
+
                 pauseBtn.setImageResource(
                     if (status == TaskStatus.PAUSED || status == TaskStatus.AWAITING_SHIZUKU) {
                         R.drawable.ic_play
@@ -69,7 +102,48 @@ class AgentOverlayBinder(
         }
     }
 
+    private fun animateVisibility(show: Boolean) {
+        if (show == isShown) return
+        isShown = show
+        if (show) {
+            pillRoot.alpha = 0f
+            pillRoot.translationY = -24f
+            pillRoot.visibility = View.VISIBLE
+            pillRoot.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(220L)
+                .start()
+        } else {
+            pillRoot.animate()
+                .alpha(0f)
+                .translationY(-20f)
+                .setDuration(180L)
+                .withEndAction {
+                    if (!isShown) pillRoot.visibility = View.GONE
+                }
+                .start()
+        }
+    }
+
+    private fun startPulse() {
+        if (pulseAnim?.isRunning == true) return
+        pulseAnim = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.25f).apply {
+            duration = 700L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+    }
+
+    private fun stopPulse() {
+        pulseAnim?.cancel()
+        pulseAnim = null
+        dot.alpha = 1f
+    }
+
     fun stop() {
+        stopPulse()
         scope?.cancel()
         scope = null
     }

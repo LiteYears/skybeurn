@@ -144,14 +144,23 @@ class AgentCursorView @JvmOverloads constructor(
             }
         }
 
-        // 3. Expanding click ripple
+        // 3. Dual-ring expanding click ripple
         if (rippleVisible) {
             val inv = 1f - rippleProgress
-            val radius = (10f + rippleProgress * 36f) * dp
-            rippleFillPaint.alpha = (inv * 75).toInt().coerceIn(0, 255)
-            rippleStrokePaint.alpha = (inv * 235).toInt().coerceIn(0, 255)
-            canvas.drawCircle(rippleX, rippleY, radius, rippleFillPaint)
-            canvas.drawCircle(rippleX, rippleY, radius, rippleStrokePaint)
+            val outerRadius = (10f + rippleProgress * 38f) * dp
+            val innerRadius = (4f + rippleProgress * 18f) * dp
+            rippleFillPaint.alpha = (inv * 70).toInt().coerceIn(0, 255)
+            rippleStrokePaint.alpha = (inv * 240).toInt().coerceIn(0, 255)
+            canvas.drawCircle(rippleX, rippleY, outerRadius, rippleFillPaint)
+            canvas.drawCircle(rippleX, rippleY, outerRadius, rippleStrokePaint)
+            val prevColor = rippleStrokePaint.color
+            val prevWidth = rippleStrokePaint.strokeWidth
+            rippleStrokePaint.color = Color.WHITE
+            rippleStrokePaint.strokeWidth = 1.6f * dp
+            rippleStrokePaint.alpha = (inv * 220).toInt().coerceIn(0, 255)
+            canvas.drawCircle(rippleX, rippleY, innerRadius, rippleStrokePaint)
+            rippleStrokePaint.color = prevColor
+            rippleStrokePaint.strokeWidth = prevWidth
         }
 
         // 4. Cursor halo + glowing pointer arrow
