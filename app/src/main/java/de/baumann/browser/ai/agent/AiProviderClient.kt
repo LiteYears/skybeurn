@@ -55,6 +55,7 @@ class AiProviderClient(
         vaultSummary: String = "",
         compactTaskState: String = "",
         lastExtractedContent: String = "",
+        taskMemoryBlock: String = "",
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -75,7 +76,8 @@ class AiProviderClient(
                 loginStateSummary = loginStateSummary,
                 vaultSummary = vaultSummary,
                 compactTaskState = compactTaskState,
-                lastExtractedContent = lastExtractedContent
+                lastExtractedContent = lastExtractedContent,
+                taskMemoryBlock = taskMemoryBlock
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)

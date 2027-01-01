@@ -77,6 +77,7 @@ class AgentTaskRunner(private val appContext: Context) {
     private val recoveryEngine = RecoveryEngine(overlayController)
     private val pageCache = PageActionCache()
     private val taskPlanner = TaskActionPlanner()
+    private val taskMemory = TaskMemoryGuard()
     private val loginAuthTracker = LoginAuthTracker()
     val credentialVault = de.baumann.browser.ai.security.CredentialVault(appContext)
     private val visionEngine = VisionEngine()
@@ -129,7 +130,7 @@ class AgentTaskRunner(private val appContext: Context) {
         val sanitizedMessages = introMessages.map { m ->
             m.copy(text = de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(m.text))
         }
-        if (sanitizedPersistedTask != null) {
+        if (sanitizedPersistedTask != null && sanitizedPersistedTask.status.isActive) {
             loginAuthTracker.startTask(sanitizedPersistedTask.goal)
             taskPlanner.startTask(sanitizedPersistedTask.goal)
         }
@@ -188,6 +189,9 @@ class AgentTaskRunner(private val appContext: Context) {
             },
             onSurfaceRouted = { action, selection ->
                 log("INFO", "Surface", "Escalated ${action.operation.name} to secondary REMOTE_PLAYWRIGHT (${selection.reason})")
+            },
+            preExecuteGuard = { action ->
+                taskMemory.rejectIfForbidden(action, lastObservedSnapshotForRouting.url)
             }
         )
         log("INFO", "Bridge", "Attached active BrowserTabBridge")
@@ -283,6 +287,14 @@ class AgentTaskRunner(private val appContext: Context) {
         recoveryEngine.reset()
         pageCache.clear()
         taskPlanner.startTask(goal)
+        val capSteps = if (config.maxSteps > 0) {
+            minOf(config.maxSteps, config.budgetConfig.maxTotalBrowserOperations.takeIf { it > 0 } ?: 24)
+        } else {
+            24
+        }
+        val initialUrl = runCatching { tabBridge?.activeWebView()?.url.orEmpty() }.getOrDefault("")
+        lastObservedSnapshotForRouting = DomSnapshot()
+        taskMemory.startTask(goal, maxSteps = capSteps, initialUrl = initialUrl)
         remotePlaywrightClient.resetSession()
         nativeScrollExhaustedForRouting = false
         lastExtractedContext = ""
@@ -431,6 +443,8 @@ class AgentTaskRunner(private val appContext: Context) {
         recoveryEngine.reset()
         pageCache.clear()
         taskPlanner.reset()
+        taskMemory.reset()
+        lastObservedSnapshotForRouting = DomSnapshot()
         remotePlaywrightClient.resetSession()
         nativeScrollExhaustedForRouting = false
         lastExtractedContext = ""
@@ -663,6 +677,28 @@ class AgentTaskRunner(private val appContext: Context) {
                     recoveryEngine.onStateObserved(beforeSnap)
                     pageCache.onSnapshotObserved(beforeSnap)
                     taskPlanner.onSnapshotObserved(beforeSnap, pageCache)
+                    val harvested = taskMemory.harvestVisiblePageFacts(beforeSnap)
+                    if (harvested.addedCount > 0) {
+                        log("INFO", "TaskMemory", "Saved ${harvested.addedCount} fact(s) once on load (total=${harvested.totalFacts})")
+                    }
+                    // Hard completion check BEFORE taking another step: stop immediately if all requested facts are saved.
+                    val preStepCompletion = taskMemory.evaluateCompletion()
+                    if (preStepCompletion.isComplete && !pausedFlag) {
+                        _uiState.update { it.copy(transientStatus = null) }
+                        val done = task.copy(
+                            status = TaskStatus.COMPLETED,
+                            activeUrl = beforeSnap.url,
+                            activeTitle = beforeSnap.title,
+                            finalSummary = preStepCompletion.reportText,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        updateTask(done)
+                        addMessage(ChatMessage(role = MessageRole.AGENT, text = preStepCompletion.reportText))
+                        log("INFO", "TaskMemory", "Completion gate fired before next action — all requested facts already collected.")
+                        if (config.showLiveCursor) cursorController?.setStatusLabel("Done")
+                        updateNotification(done, actionLabel = "Completed")
+                        return@launch
+                    }
                     recoveryEngine.navigationProhibited = taskPlanner.constraints.noNavigationAfterLoad
                     loginAuthTracker.onSnapshotObserved(beforeSnap)
                     researchOrchestrator.recordSourceVisited(beforeSnap.url, beforeSnap.title, beforeSnap.activeTabIndex)
@@ -757,6 +793,10 @@ class AgentTaskRunner(private val appContext: Context) {
                             budgetLimit = config.budgetConfig.maxTotalBrowserOperations,
                             reservedVerificationOps = config.budgetConfig.reservedVerificationOperations
                         ).toPromptBlock()
+                        val taskMemoryBlock = taskMemory.toPromptBlock(
+                            outstandingObjectives = taskPlanner.outstandingObjectiveLabels(),
+                            allObjectivesCompleted = taskPlanner.allObjectivesCompleted()
+                        )
                         _uiState.update { it.copy(streamingThought = "") }
                         if (config.showLiveCursor) {
                             cursorController?.setStatusLabel("Thinking…")
@@ -781,6 +821,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             vaultSummary = credentialVault.buildPromptSummary(beforeSnap.url),
                             compactTaskState = compactTaskState,
                             lastExtractedContent = lastExtractedContext,
+                            taskMemoryBlock = taskMemoryBlock,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
@@ -1135,8 +1176,33 @@ class AgentTaskRunner(private val appContext: Context) {
 
                     val actionToRun = effectiveAction
 
-                    // 1. Preserve original task constraints (block same-page #fragment URLs and prohibited nav).
+                    // 0. Permanent TaskMemory hard-stop guard (2 no-progress attempts or repeated-action budget stop).
                     if (actionToRun is AgentAction.Browser) {
+                        val memoryGuard = taskMemory.checkBeforeAction(actionToRun, beforeSnap.url)
+                        if (!memoryGuard.allowed) {
+                            val stuck = taskMemory.evaluateStuckStop(memoryGuard.reason)
+                            if (stuck.shouldStop) {
+                                _uiState.update { it.copy(transientStatus = null) }
+                                val paused = task.copy(
+                                    status = TaskStatus.PAUSED,
+                                    lastError = stuck.reason,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                                updateTask(paused)
+                                addMessage(ChatMessage(role = MessageRole.SYSTEM, text = stuck.reportText))
+                                log("WARN", "TaskMemory", stuck.reportText)
+                                if (config.showLiveCursor) cursorController?.setStatusLabel("Stopped cleanly")
+                                updateNotification(paused, actionLabel = "Stopped: ${stuck.reason.take(50)}")
+                                return@launch
+                            }
+                            nudgeWarning = "${memoryGuard.reason} NEXT: ${memoryGuard.suggestedStrategy}"
+                            log("WARN", "TaskMemory", memoryGuard.reason)
+                            nextForceToolChoice = true
+                            delay(100L)
+                            continue
+                        }
+
+                        // 1. Preserve original task constraints (block same-page #fragment URLs and prohibited nav).
                         val constraintDecision = taskPlanner.checkConstraints(actionToRun, beforeSnap.url)
                         if (!constraintDecision.allowed) {
                             nudgeWarning = "CONSTRAINT BLOCKED: ${constraintDecision.reason} ${constraintDecision.suggestedAction}"
@@ -1226,19 +1292,31 @@ class AgentTaskRunner(private val appContext: Context) {
                     if (!budgetCheck.allowed) {
                         researchOrchestrator.updateBudgetCounters(budgetTracker.snapshot())
                         log("WARN", "Budget", budgetCheck.message)
-                        if (budgetCheck.shouldPauseTask) {
+                        // Treat repeated-action / repeated-extraction / wait budget warnings as HARD STOPS for that action.
+                        if (budgetCheck.violatedLimit in setOf(
+                                ExecutionBudgetTracker.BudgetLimitType.REPEATED_IDENTICAL_ACTION,
+                                ExecutionBudgetTracker.BudgetLimitType.REPEATED_EXTRACTION,
+                                ExecutionBudgetTracker.BudgetLimitType.UNPRODUCTIVE_WAITING
+                            )
+                        ) {
+                            taskMemory.hardStopAction(actionToRun, budgetCheck.message)
+                            log("WARN", "TaskMemory", "Hard-stopped action permanently after budget warning: ${describeActionName(actionToRun)}")
+                        }
+                        val stuck = taskMemory.evaluateStuckStop(budgetCheck.message)
+                        if (budgetCheck.shouldPauseTask || stuck.shouldStop) {
+                            val report = if (stuck.shouldStop) stuck.reportText else taskMemory.buildCollectedFactsReport("Paused: ${budgetCheck.message}")
                             val paused = task.copy(
                                 status = TaskStatus.PAUSED,
-                                lastError = budgetCheck.message,
+                                lastError = if (stuck.shouldStop) stuck.reason else budgetCheck.message,
                                 updatedAt = System.currentTimeMillis()
                             )
                             updateTask(paused)
-                            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Paused: ${budgetCheck.message}"))
+                            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = report))
                             if (config.showLiveCursor) cursorController?.setStatusLabel("Budget limit")
                             updateNotification(paused, actionLabel = "Paused: budget limit reached")
                             return@launch
                         }
-                        nudgeWarning = "BUDGET LIMIT: ${budgetCheck.message}"
+                        nudgeWarning = "HARD STOP (BUDGET): ${budgetCheck.message} This action is forbidden for the rest of the task — switch strategy or call `complete_task` with collected facts."
                         nextForceToolChoice = true
                         delay(180L)
                         continue
@@ -1419,6 +1497,21 @@ class AgentTaskRunner(private val appContext: Context) {
                     }
 
                     // Run intelligent recovery engine over the verified observe -> act -> verify record
+                    val postExcerpt = (finalResult as? ActionResult.Success)?.data?.get("excerpt").orEmpty()
+                    val memProgress = taskMemory.recordAfterAction(
+                        action = actionToRun,
+                        result = finalResult,
+                        before = beforeSnap,
+                        after = afterSnap,
+                        verification = verification,
+                        extractedText = postExcerpt,
+                        isMultiSiteResearch = researchOrchestrator.ledger.isMultiSiteResearch
+                    )
+                    if (memProgress.newlyBannedItem != null) {
+                        log("WARN", "TaskMemory", "Banned for rest of task: ${memProgress.newlyBannedItem}")
+                    }
+                    val postStepCompletion = taskMemory.evaluateCompletion()
+                    val stuckAfterAction = taskMemory.evaluateStuckStop(memProgress.reason)
                     val recovery = recoveryEngine.evaluateAndRecord(
                         action = actionToRun,
                         objective = task.goal,
@@ -1596,9 +1689,34 @@ class AgentTaskRunner(private val appContext: Context) {
                         "#${step.index} ${step.actionName} -> $resultSummary [${verification.status}]"
                     )
 
-                    if ((recovery.shouldPauseAsBlocked && !shouldAutoSkipBlockedSource || scrollExhaustedPauseMessage != null) && !pausedFlag) {
-                        val pauseErr = scrollExhaustedPauseMessage
-                            ?: recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." }
+                    if (postStepCompletion.isComplete && !pausedFlag) {
+                        _uiState.update { it.copy(transientStatus = null) }
+                        val done = task.copy(
+                            status = TaskStatus.COMPLETED,
+                            activeUrl = afterSnap.url,
+                            activeTitle = afterSnap.title,
+                            finalSummary = postStepCompletion.reportText,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        updateTask(done)
+                        addMessage(ChatMessage(role = MessageRole.AGENT, text = postStepCompletion.reportText))
+                        log("INFO", "TaskMemory", "Completion gate fired after step #${step.index} — stopped without extra navigation.")
+                        if (config.showLiveCursor) cursorController?.setStatusLabel("Done")
+                        updateNotification(done, actionLabel = "Completed")
+                        return@launch
+                    }
+
+                    if ((stuckAfterAction.shouldStop || (recovery.shouldPauseAsBlocked && !shouldAutoSkipBlockedSource) || scrollExhaustedPauseMessage != null) && !pausedFlag) {
+                        val pauseErr = when {
+                            stuckAfterAction.shouldStop -> stuckAfterAction.reason
+                            scrollExhaustedPauseMessage != null -> scrollExhaustedPauseMessage
+                            else -> recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." }
+                        }
+                        val reportMsg = if (stuckAfterAction.shouldStop) {
+                            stuckAfterAction.reportText
+                        } else {
+                            taskMemory.buildCollectedFactsReport("Paused: $pauseErr")
+                        }
                         val blocked = task.copy(
                             status = TaskStatus.PAUSED,
                             lastError = pauseErr,
@@ -1608,11 +1726,11 @@ class AgentTaskRunner(private val appContext: Context) {
                         addMessage(
                             ChatMessage(
                                 role = MessageRole.SYSTEM,
-                                text = "Paused: ${blocked.lastError}"
+                                text = reportMsg
                             )
                         )
                         if (config.showLiveCursor) cursorController?.setStatusLabel("Blocked")
-                        updateNotification(blocked, actionLabel = "Blocked — needs help")
+                        updateNotification(blocked, actionLabel = "Stopped — needs help")
                         return@launch
                     }
 

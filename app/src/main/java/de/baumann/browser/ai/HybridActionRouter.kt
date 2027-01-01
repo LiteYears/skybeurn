@@ -19,12 +19,16 @@ class HybridActionRouter(
     private val surfaceSelector: (AgentAction.Browser) -> SurfaceSelection = {
         SurfaceSelection(ExecutionSurface.NATIVE_WEBVIEW, "native_primary")
     },
-    private val onSurfaceRouted: (AgentAction.Browser, SurfaceSelection) -> Unit = { _, _ -> }
+    private val onSurfaceRouted: (AgentAction.Browser, SurfaceSelection) -> Unit = { _, _ -> },
+    var preExecuteGuard: ((AgentAction) -> ActionResult.Rejected?)? = null
 ) {
     suspend fun execute(
         action: AgentAction,
         userConfirmed: Boolean = false
     ): ActionResult {
+        preExecuteGuard?.invoke(action)?.let { rejected ->
+            return rejected
+        }
         return when (action) {
             is AgentAction.Browser -> {
                 val validationError = ActionArgumentValidator.validateBrowser(action)

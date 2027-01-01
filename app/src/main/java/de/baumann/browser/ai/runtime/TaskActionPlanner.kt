@@ -378,6 +378,11 @@ class TaskActionPlanner {
     fun allObjectivesCompleted(): Boolean =
         objectives.isNotEmpty() && objectives.all { it.completed }
 
+    fun outstandingObjectiveLabels(): List<String> =
+        objectives.filter { !it.completed }.map { obj ->
+            if (obj.targetText.isNotBlank()) "${obj.label}(${obj.targetText})" else obj.label
+        }
+
     fun nextActionGuidance(snapshot: DomSnapshot, cache: PageActionCache): String {
         val pending = objectives.firstOrNull { !it.completed }
             ?: return if (objectives.isNotEmpty()) {

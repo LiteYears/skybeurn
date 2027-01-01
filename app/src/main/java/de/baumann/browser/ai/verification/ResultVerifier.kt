@@ -606,9 +606,30 @@ class ResultVerifier {
                     )
                 }
             }
-            BrowserOperation.SWITCH_TAB,
-            BrowserOperation.CLOSE_TAB,
-            BrowserOperation.LIST_TABS -> VerificationResult(true, "Tab operation complete", result.summary, 0.9f, stateChanged = true)
+            BrowserOperation.SWITCH_TAB -> {
+                val changed = after.url != before.url || after.visibleText != before.visibleText || after.title != before.title
+                VerificationResult(
+                    passed = true,
+                    expected = "Switch reveals target tab state",
+                    actual = if (changed) "${result.summary} [active page changed]" else "${result.summary} [no change — same page/content]",
+                    confidence = if (changed) 0.9f else 0.6f,
+                    stateChanged = changed
+                )
+            }
+            BrowserOperation.CLOSE_TAB -> VerificationResult(
+                passed = true,
+                expected = "Tab closed",
+                actual = result.summary,
+                confidence = 0.9f,
+                stateChanged = after.activeTabIndex != before.activeTabIndex || after.url != before.url
+            )
+            BrowserOperation.LIST_TABS -> VerificationResult(
+                passed = true,
+                expected = "Open tabs listed",
+                actual = result.summary,
+                confidence = 0.9f,
+                stateChanged = false
+            )
             BrowserOperation.CAPTURE_SCREENSHOT -> {
                 val hasSize = (result.data["width"]?.toIntOrNull() ?: 0) > 0
                 VerificationResult(hasSize, "Screenshot captured", result.summary, if (hasSize) 0.95f else 0.8f)

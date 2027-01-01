@@ -325,8 +325,15 @@ class LoginAuthTracker {
             RegexOption.IGNORE_CASE
         )
 
-        fun isLoginVerificationGoal(goal: String): Boolean =
-            LOGIN_GOAL_REGEX.containsMatchIn(goal)
+        private val POPUP_DISMISS_CLAUSE_REGEX = Regex(
+            """\b(?:if\s+(?:a|any|the)\s+)?(?:sign\s*up|signup|log\s*in|login|sign\s*in|signin)\s+(?:popup|pop-up|modal|dialog|banner|prompt|overlay)\b[^.!?]*""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun isLoginVerificationGoal(goal: String): Boolean {
+            val cleaned = POPUP_DISMISS_CLAUSE_REGEX.replace(goal, " ")
+            return LOGIN_GOAL_REGEX.containsMatchIn(cleaned)
+        }
 
         fun classifyInterfaceState(
             snapshot: DomSnapshot,

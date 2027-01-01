@@ -958,7 +958,15 @@ class DomObserver {
 
     var rawText = '';
     if (document.body) {
-      rawText = (document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 3800);
+      var ct = (document.contentType || '').toLowerCase();
+      var preEl = document.body.children && document.body.children.length === 1 && document.body.children[0].tagName === 'PRE' ? document.body.children[0] : null;
+      var bodyCandidate = (preEl ? (preEl.textContent || '') : (document.body.innerText || document.body.textContent || '')).trim();
+      var isJsonBody = ct.indexOf('json') >= 0 || ct.indexOf('text/plain') >= 0 || (bodyCandidate.charAt(0) === '{' || bodyCandidate.charAt(0) === '[');
+      if (isJsonBody) {
+        rawText = bodyCandidate.slice(0, 12000);
+      } else {
+        rawText = bodyCandidate.replace(/\s+/g, ' ').trim().slice(0, 3800);
+      }
     }
 
     return JSON.stringify({

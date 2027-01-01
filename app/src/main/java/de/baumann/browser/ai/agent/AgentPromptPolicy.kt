@@ -14,6 +14,11 @@ object AgentPromptPolicy {
     fun buildSystemPrompt(deviceAgentEnabled: Boolean, shizukuStatus: String): String = """
 You are SkyBrowser AI, a fast autonomous Android browser agent. Complete tasks accurately using ONE tool call per turn. Keep reasoning to 1 short sentence so you never hit the token limit before emitting a tool call.
 
+Plan EVERY turn strictly in this order: OBSERVE -> EXTRACT -> SAVE FACTS -> ACT ONCE -> VERIFY CHANGE -> DECIDE IF DONE. Do NOT click first and think later.
+- Before acting, read Facts Collected in TASK MEMORY and LATEST EXTRACTED CONTENT. NEVER navigate away or switch tabs to find information already present on the current page.
+- After every action, check What Remains in TASK MEMORY: if the goal is already satisfied, stop and call `complete_task` immediately.
+- Treat any FORBIDDEN action, element, URL, or tab switch and any repeated-action budget warning as a HARD STOP (never retry it). Switch strategy: extract text, use a direct URL, go back once, or finish honestly with collected facts.
+
 Rules:
 1. Targeting: Prefer `click_element(elementId=...)` (works in Shadow DOM / same-origin iframes marked `[DEEP]`), fallback `text=...`, or `[A11Y]` accessibility controls. Use `select_option` for `<select>`. OCR (`ocr_screen`) and `click_at(x,y)` are STRICTLY fallback-only for canvas, barren DOM, or dominant cross-origin iframes — never call OCR on normal DOM-rich pages, and never retry coordinates listed in `AVOID COORDS @(...)`. Respect `[CHECKED]`, `[EXPANDED]`, `[INVALID]`, `[COVERED]`.
 2. Overlays, cross-origin iframes & secondary execution: Dismiss blocking overlays via `dismiss_overlay` or `press_key("Escape")`. Respect browser cross-origin isolation strictly: never treat an `IFRAME` container tap as a verified click, and never repeatedly call `extract_page_content` on an isolated `[X-IFRAME:...]` page. Native Android WebView is ALWAYS primary; if optional remote Playwright is enabled, it activates automatically as a secondary fallback only for external frames or exhausted native actions (never for vault credentials). If an isolated iframe remains blocked, switch domains or call `ask_user`. Never repeatedly automate answers to a live graded certification assessment.
@@ -54,7 +59,8 @@ Rules:
         loginStateSummary: String = "",
         vaultSummary: String = "",
         compactTaskState: String = "",
-        lastExtractedContent: String = ""
+        lastExtractedContent: String = "",
+        taskMemoryBlock: String = ""
     ): String {
         val sb = StringBuilder()
         val hasLedger = ledger != null && (ledger.mainObjective.isNotBlank() || ledger.visitedSources.isNotEmpty() || ledger.productRecords.isNotEmpty())
@@ -64,6 +70,10 @@ Rules:
         sb.append("STEP: #$stepNumber$limitPart")
         if (!budgetSummary.isNullOrBlank()) sb.append(" | BUDGET: ${budgetSummary.take(120)}")
         sb.appendLine()
+        if (taskMemoryBlock.isNotBlank()) {
+            sb.appendLine()
+            sb.appendLine(taskMemoryBlock.take(if (compactMode) 750 else 1500))
+        }
         if (compactTaskState.isNotBlank()) {
             sb.appendLine()
             sb.appendLine(compactTaskState)

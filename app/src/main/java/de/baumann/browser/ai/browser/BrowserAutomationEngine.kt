@@ -1726,6 +1726,42 @@ class BrowserAutomationEngine(
             return extractPageContent(offset = 0, maxChars = maxChars, cursor = cursor)
         }
         cursor?.setStatusLabel("Searching page…")
+        // Handle JSON / API response pages directly by parsing full body and searching keys/values.
+        val rawBodyCheck = evalJson(
+            webView,
+            "(function(){var ct=(document.contentType||'').toLowerCase();var pre=document.body&&document.body.children&&document.body.children.length===1&&document.body.children[0].tagName==='PRE'?document.body.children[0]:null;var t=(pre?(pre.textContent||''):(document.body?(document.body.innerText||document.body.textContent||''):'')).trim();return JSON.stringify({ct:ct,body:t.slice(0,24000)});})();"
+        )
+        val rawJsonBody = rawBodyCheck?.optString("body", "").orEmpty()
+        val rawUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        if (de.baumann.browser.ai.browser.JsonPageParser.looksLikeJson(rawJsonBody, rawUrl)) {
+            val jsonHits = de.baumann.browser.ai.browser.JsonPageParser.searchEntries(
+                rawBody = rawJsonBody,
+                keywords = keywords,
+                url = rawUrl,
+                maxMatches = maxMatches.coerceIn(1, 25),
+                maxChars = maxChars.coerceIn(200, 8000)
+            )
+            if (jsonHits.isNotBlank()) {
+                val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+                val outcome = researchOrchestrator?.recordExtractionAttemptDetailed(rawUrl, cleanQuery, jsonHits)
+                    ?: de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT
+                researchOrchestrator?.recordContentInspected(rawUrl, title, activeTabIndex())
+                researchOrchestrator?.recordEvidence(rawUrl, cleanQuery, "json", jsonHits)
+                return ActionResult.Success(
+                    summary = "Found JSON fields (${jsonHits.length} chars) for [${keywords.take(5).joinToString(", ")}]: ${jsonHits.take(180)}",
+                    data = mapOf(
+                        "scope" to "json_search",
+                        "foundTarget" to "true",
+                        "charCount" to jsonHits.length.toString(),
+                        "totalChars" to jsonHits.length.toString(),
+                        "keywords" to keywords.joinToString(","),
+                        "duplicate" to (outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT).toString(),
+                        "extractionOutcome" to outcome.name,
+                        "excerpt" to jsonHits
+                    )
+                )
+            }
+        }
         val kwJson = org.json.JSONArray(keywords).toString()
         val safeMaxMatches = maxMatches.coerceIn(1, 20)
         val safeMaxChars = maxChars.coerceIn(200, 8000)
@@ -2295,6 +2331,41 @@ class BrowserAutomationEngine(
         cursor?.setStatusLabel("Extracting article…")
         val safeOffset = offset.coerceAtLeast(0)
         val safeMax = maxChars.coerceIn(200, 8000)
+        // Handle JSON / API response pages as structured text instead of returning EMPTY_PAGE.
+        val rawBodyCheck = evalJson(
+            webView,
+            "(function(){var ct=(document.contentType||'').toLowerCase();var pre=document.body&&document.body.children&&document.body.children.length===1&&document.body.children[0].tagName==='PRE'?document.body.children[0]:null;var t=(pre?(pre.textContent||''):(document.body?(document.body.innerText||document.body.textContent||''):'')).trim();return JSON.stringify({ct:ct,body:t.slice(0,24000)});})();"
+        )
+        val rawJsonBody = rawBodyCheck?.optString("body", "").orEmpty()
+        val rawUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val jsonParsed = de.baumann.browser.ai.browser.JsonPageParser.parseBody(rawJsonBody, rawUrl)
+        if (jsonParsed.isJson && jsonParsed.formattedSummary.isNotBlank()) {
+            val fullText = jsonParsed.formattedSummary
+            val startIdx = safeOffset.coerceAtMost(fullText.length)
+            val slice = fullText.substring(startIdx, (startIdx + safeMax).coerceAtMost(fullText.length))
+            val endIdx = startIdx + slice.length
+            val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+            val outcome = researchOrchestrator?.recordExtractionAttemptDetailed(rawUrl, "page:$safeOffset", slice)
+                ?: de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT
+            researchOrchestrator?.recordContentInspected(rawUrl, title, activeTabIndex())
+            researchOrchestrator?.recordEvidence(rawUrl, "page:$safeOffset", title, slice)
+            return ActionResult.Success(
+                summary = "Extracted ${slice.length} chars scope=json ($startIdx..$endIdx/${fullText.length}): ${slice.take(180)}",
+                data = mapOf(
+                    "scope" to "json",
+                    "foundTarget" to "true",
+                    "selector" to "pre",
+                    "charCount" to slice.length.toString(),
+                    "totalChars" to fullText.length.toString(),
+                    "startOffset" to startIdx.toString(),
+                    "endOffset" to endIdx.toString(),
+                    "truncated" to (endIdx < fullText.length).toString(),
+                    "duplicate" to (outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT).toString(),
+                    "extractionOutcome" to outcome.name,
+                    "excerpt" to slice
+                )
+            )
+        }
         val script = """
 (function() {
   var reqOffset = $safeOffset;
