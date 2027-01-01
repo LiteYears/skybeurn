@@ -80,6 +80,55 @@ data class ProductSpecField(
 }
 
 /**
+ * Parsed purchasing/research constraints that every candidate product must satisfy.
+ */
+data class ResearchConstraints(
+    val maxPrice: Double? = null,
+    val currencySymbol: String = "$",
+    val targetYear: Int? = null,
+    val requiredCategory: String = "",
+    val excludeFoldables: Boolean = false,
+    val minProductCount: Int = 1
+) {
+    val hasAny: Boolean
+        get() = maxPrice != null || targetYear != null || requiredCategory.isNotBlank() || minProductCount > 1
+
+    fun summary(): String = buildList {
+        maxPrice?.let { add("maxPrice<=${currencySymbol}${if (it % 1.0 == 0.0) it.toInt() else it}") }
+        targetYear?.let { add("year=$it") }
+        if (requiredCategory.isNotBlank()) add("category=$requiredCategory")
+        if (excludeFoldables) add("no-foldables")
+        if (minProductCount > 1) add("minProducts=$minProductCount")
+    }.joinToString(", ")
+}
+
+/**
+ * Distinguishes new information from duplicate queries and duplicate extracted content.
+ */
+enum class ExtractionOutcome {
+    NEW_CONTENT,
+    DUPLICATE_QUERY,
+    DUPLICATE_CONTENT
+}
+
+/**
+ * Factual task-completion audit computed purely from verified ledger state,
+ * never from merely reaching the end of a planner workflow.
+ */
+data class TaskCompletionAudit(
+    val passed: Boolean,
+    val qualifyingProductCount: Int,
+    val verifiedUnderBudgetCount: Int,
+    val rejectedProductCount: Int,
+    val inspectedSourceCount: Int,
+    val hasOfficialSource: Boolean,
+    val missingReasons: List<String> = emptyList()
+) {
+    val missingSummary: String
+        get() = missingReasons.joinToString("; ")
+}
+
+/**
  * Structured product research record tracking all required hardware specs independently.
  */
 data class ProductRecord(
@@ -91,8 +140,18 @@ data class ProductRecord(
     val battery: ProductSpecField = ProductSpecField(),
     val display: ProductSpecField = ProductSpecField(),
     val officialSourceUrl: String = "",
-    val notes: String = ""
+    val notes: String = "",
+    val constraintStatus: String = "OK",
+    val rejectedReason: String = ""
 ) {
+    val isRejected: Boolean get() = rejectedReason.isNotBlank()
+
+    fun parsedPriceAmount(): Double? {
+        if (!price.isKnown) return null
+        val cleaned = price.value.replace(",", "")
+        return Regex("""\d+(?:\.\d{1,2})?""").find(cleaned)?.value?.toDoubleOrNull()
+    }
+
     fun fieldByName(fieldName: String): ProductSpecField? = when (normalizeFieldName(fieldName)) {
         "price" -> price
         "processor" -> processor
@@ -240,11 +299,18 @@ data class TaskExecutionLedger(
     val deadUrls: Map<String, String> = emptyMap(),
     val candidateUrls: List<String> = emptyList(),
     val nextDirective: String = "",
+    val constraints: ResearchConstraints = ResearchConstraints(),
     val researchPhase: ResearchPhase = ResearchPhase.PHASE_A_SEARCH,
     val completedPhases: List<ResearchPhase> = emptyList(),
     val budgetCounters: BudgetCounters = BudgetCounters(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
+    val qualifyingProducts: List<ProductRecord>
+        get() = productRecords.filter { !it.isRejected }
+
+    val rejectedProducts: List<ProductRecord>
+        get() = productRecords.filter { it.isRejected }
+
     val distinctHosts: Set<String>
         get() = visitedSources.filter { !it.isBlocked }.map { it.host }.filter { it.isNotBlank() }.toSet()
 
@@ -263,13 +329,16 @@ data class TaskExecutionLedger(
         if (!compact && mainObjective.isNotBlank()) {
             sb.appendLine("  Objective: ${mainObjective.take(140)}")
         }
+        if (constraints.hasAny) {
+            sb.appendLine("  CONSTRAINTS (STRICT): ${constraints.summary()}")
+        }
         if (isMultiSiteResearch) {
             sb.appendLine("  Phase: ${researchPhase.name} (${researchPhase.label})")
             if (completedPhases.isNotEmpty()) {
                 sb.appendLine("  Done Phases: ${completedPhases.joinToString(", ") { it.name }}")
             }
             val blockedPart = if (blockedSources.isNotEmpty()) " | Blocked: ${blockedSources.size}" else ""
-            sb.appendLine("  Hosts: opened=${distinctHosts.size} | inspected=${inspectedHosts.size}$blockedPart")
+            sb.appendLine("  Hosts: opened=${distinctHosts.size} | inspected=${inspectedHosts.size}$blockedPart | products=${qualifyingProducts.size} (rejected=${rejectedProducts.size})")
         }
         if (nextDirective.isNotBlank()) {
             sb.appendLine("  NEXT REQUIRED ACTION: $nextDirective")
@@ -302,18 +371,24 @@ data class TaskExecutionLedger(
             sb.appendLine("  Evidence Store (external): ${evidenceRecords.size} note(s) across $hosts host(s); latest=${latest.host}$anchorPart")
         }
         if (productRecords.isNotEmpty()) {
-            sb.appendLine("  Product Records (${productRecords.size}):")
+            sb.appendLine("  Product Records (qualifying=${qualifyingProducts.size}, rejected=${rejectedProducts.size}):")
             productRecords.take(if (compact) 5 else 8).forEach { p ->
-                val fields = ProductRecord.REQUIRED_SPEC_FIELDS.joinToString(", ") { f ->
-                    val spec = p.fieldByName(f)
-                    when {
-                        spec == null || !spec.isKnown -> "$f=?"
-                        spec.isVerified -> "$f=${spec.value.take(18)}[V]"
-                        else -> "$f=${spec.value.take(18)}[U]"
+                if (p.isRejected) {
+                    sb.appendLine("    * ${p.name}: [REJECTED: ${p.rejectedReason.take(40)}]")
+                } else {
+                    val fields = ProductRecord.REQUIRED_SPEC_FIELDS.joinToString(", ") { f ->
+                        val spec = p.fieldByName(f)
+                        when {
+                            spec == null || !spec.isKnown -> "$f=?"
+                            spec.isVerified -> "$f=${spec.value.take(18)}[V]"
+                            else -> "$f=${spec.value.take(18)}[U]"
+                        }
                     }
+                    sb.appendLine("    * ${p.name}: $fields")
                 }
-                sb.appendLine("    * ${p.name}: $fields")
             }
+        } else if (isMultiSiteResearch) {
+            sb.appendLine("  Product Records: NONE YET — call record_product_spec for qualifying phones!")
         }
         if (extractedFacts.isNotEmpty()) {
             sb.appendLine("  Verified Facts: ${extractedFacts.count { it.verificationStatus == VerificationStatus.VERIFIED }}/${extractedFacts.size}")

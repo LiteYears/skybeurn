@@ -154,12 +154,22 @@ class OrchestrationUpgradeRegressionTest {
         )
         assertTrue(dup2)
 
-        // Third inspection count also hard-blocks non-official already-inspected host
+        // Distinct new-field query on same inspected host is still allowed (same domain != same evidence).
         orch.recordContentInspected(techAdvisor, "Tech Advisor", tabIndex = 0)
         orch.recordContentInspected(techAdvisor, "Tech Advisor", tabIndex = 0)
-        val gateCount = orch.checkExtractionAllowed(techAdvisor, "unique brand new keyword")
-        assertFalse(gateCount.allowed)
-        assertTrue(gateCount.reason.contains("techadvisor.com"))
+        val gateUnique = orch.checkExtractionAllowed(techAdvisor, "unique brand new keyword")
+        assertTrue("Distinct query should remain allowed: ${gateUnique.reason}", gateUnique.allowed)
+
+        // Second consecutive identical excerpt hard-blocks the host.
+        val dup3 = orch.recordExtractionAttempt(
+            techAdvisor,
+            "another distinct keyword",
+            "Samsung Galaxy A26 features a 5,200mAh battery and OLED display."
+        )
+        assertTrue(dup3)
+        val gateDupContent = orch.checkExtractionAllowed(techAdvisor, "one more keyword")
+        assertFalse(gateDupContent.allowed)
+        assertTrue(gateDupContent.reason.contains("techadvisor.com"))
     }
 
     // --- 4. Corroborated spec verification ---

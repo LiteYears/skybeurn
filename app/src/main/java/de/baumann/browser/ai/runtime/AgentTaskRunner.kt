@@ -443,6 +443,7 @@ class AgentTaskRunner(private val appContext: Context) {
             var nextForceToolChoice = false
             var compactRetryMode = false
             var consecutiveTruncations = 0
+            var prematureCompleteAttempts = 0
             var lastFailedScrollTarget = ""
             val visitedUrls = mutableListOf<String>()
             val retryBackoffsMs = longArrayOf(900L, 1800L, 3000L)
@@ -597,10 +598,13 @@ class AgentTaskRunner(private val appContext: Context) {
                             val err = turnResult.exceptionOrNull()
                             val apiErr = err as? AiProviderClient.ApiErrorException
                             val reason = err?.message ?: "AI request failed"
-                            val isNonRetryable = apiErr?.isNonRetryable == true ||
-                                reason.contains("HTTP 400", ignoreCase = true) ||
+                            val isAuthError = apiErr?.kind == AiProviderClient.ApiErrorKind.AUTH_ERROR ||
+                                apiErr?.code in setOf(401, 403) ||
                                 reason.contains("HTTP 401", ignoreCase = true) ||
                                 reason.contains("HTTP 403", ignoreCase = true)
+                            val isNonRetryable = apiErr?.isNonRetryable == true ||
+                                isAuthError ||
+                                reason.contains("HTTP 400", ignoreCase = true)
                             recoveryEngine.onApiError(apiErr?.code, reason)
 
                             if (!isNonRetryable && consecutivePlanErrorCount < retryBackoffsMs.size && !pausedFlag) {
@@ -624,14 +628,15 @@ class AgentTaskRunner(private val appContext: Context) {
                             )
                             updateTask(failed)
                             addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Error: ${failed.lastError}"))
-                            log(
-                                "ERROR",
-                                "AI",
-                                if (isNonRetryable) "Planning halted on non-retryable API error (browser state preserved): ${failed.lastError}"
-                                else "Planning failed after retries: ${failed.lastError}"
-                            )
+                            val logTag = if (isAuthError) "ProviderAuth" else "AI"
+                            val logMsg = when {
+                                isAuthError -> "Provider auth/model-access failure (NOT a browser failure; browser state preserved): ${failed.lastError}"
+                                isNonRetryable -> "Planning halted on non-retryable API error (browser state preserved): ${failed.lastError}"
+                                else -> "Planning failed after retries: ${failed.lastError}"
+                            }
+                            log("ERROR", logTag, logMsg)
                             if (config.showLiveCursor) {
-                                cursorController?.setStatusLabel("Error — retry?")
+                                cursorController?.setStatusLabel(if (isAuthError) "Provider auth error" else "Error — retry?")
                             }
                             updateNotification(failed.copy(status = TaskStatus.PAUSED), actionLabel = "Error: ${failed.lastError?.take(60)}")
                             return@launch
@@ -647,6 +652,34 @@ class AgentTaskRunner(private val appContext: Context) {
                             recoveryEngine.onToolInvoked()
                             nudgeWarning = null
                             if (researchOrchestrator.ledger.isMultiSiteResearch) {
+                                val audit = researchOrchestrator.auditCompletionReadiness()
+                                if (!audit.passed) {
+                                    prematureCompleteAttempts++
+                                    if (prematureCompleteAttempts < 3) {
+                                        val nextAction = researchOrchestrator.nextRequiredSourceAction()
+                                        nudgeWarning = "COMPLETION GATE FAILED (not marked complete): ${audit.missingSummary}. NEXT: $nextAction"
+                                        nextForceToolChoice = true
+                                        log("WARN", "CompletionGate", "Rejected premature completion (#$prematureCompleteAttempts/3): ${audit.missingSummary}")
+                                        delay(200L)
+                                        continue
+                                    }
+                                    val incompleteReport = "INCOMPLETE RESEARCH REPORT (completion gate not satisfied: ${audit.missingSummary})\n\n" +
+                                        turn.completionSummary.ifBlank { researchOrchestrator.generateComparisonReport() }
+                                    val paused = task.copy(
+                                        status = TaskStatus.PAUSED,
+                                        finalSummary = incompleteReport,
+                                        lastError = "Research incomplete: ${audit.missingSummary}",
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                    updateTask(paused)
+                                    addMessage(ChatMessage(role = MessageRole.AGENT, text = incompleteReport))
+                                    log("WARN", "Task", "Paused incomplete research (not marked Completed): ${audit.missingSummary}")
+                                    if (config.showLiveCursor) {
+                                        cursorController?.setStatusLabel("Incomplete — paused")
+                                    }
+                                    updateNotification(paused, actionLabel = "Incomplete: ${audit.missingSummary.take(60)}")
+                                    return@launch
+                                }
                                 researchOrchestrator.markReportCompleted()
                             }
                             val summary = turn.completionSummary.ifBlank { "Task completed." }

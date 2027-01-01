@@ -2,10 +2,13 @@ package de.baumann.browser.ai.research
 
 import de.baumann.browser.ai.model.EvidenceRecord
 import de.baumann.browser.ai.model.ExtractedFact
+import de.baumann.browser.ai.model.ExtractionOutcome
 import de.baumann.browser.ai.model.FailedOperationRecord
 import de.baumann.browser.ai.model.ProductRecord
 import de.baumann.browser.ai.model.ProductSpecField
+import de.baumann.browser.ai.model.ResearchConstraints
 import de.baumann.browser.ai.model.ResearchPhase
+import de.baumann.browser.ai.model.TaskCompletionAudit
 import de.baumann.browser.ai.model.TaskExecutionLedger
 import de.baumann.browser.ai.model.VerificationStatus
 import de.baumann.browser.ai.model.VisitedSource
@@ -42,13 +45,19 @@ class ResearchOrchestrator(
     private val extractionHashesByHost = mutableMapOf<String, MutableSet<Int>>()
     private val extractionQueriesByHost = mutableMapOf<String, MutableList<Set<String>>>()
     private val duplicateExtractionsByHost = mutableMapOf<String, Int>()
+    private val consecutiveDuplicateContentByHost = mutableMapOf<String, Int>()
 
     var ledger: TaskExecutionLedger = TaskExecutionLedger()
         private set
 
     fun restore(persisted: TaskExecutionLedger?) {
         if (persisted != null && persisted.mainObjective.isNotBlank()) {
-            ledger = persisted
+            val resolvedConstraints = if (!persisted.constraints.hasAny) {
+                parseConstraints(persisted.mainObjective)
+            } else {
+                persisted.constraints
+            }
+            ledger = persisted.copy(constraints = resolvedConstraints)
             refreshNextDirective()
         }
     }
@@ -57,7 +66,9 @@ class ResearchOrchestrator(
         extractionHashesByHost.clear()
         extractionQueriesByHost.clear()
         duplicateExtractionsByHost.clear()
+        consecutiveDuplicateContentByHost.clear()
         val multiSite = isMultiSiteResearchGoal(goal)
+        val constraints = parseConstraints(goal)
         val subtasks = if (multiSite) {
             ResearchPhase.entries.map { "${it.name}: ${it.label}" }
         } else {
@@ -67,6 +78,7 @@ class ResearchOrchestrator(
             mainObjective = goal,
             isMultiSiteResearch = multiSite,
             subtasks = subtasks,
+            constraints = constraints,
             researchPhase = ResearchPhase.PHASE_A_SEARCH,
             updatedAt = clock()
         )
@@ -77,6 +89,7 @@ class ResearchOrchestrator(
         extractionHashesByHost.clear()
         extractionQueriesByHost.clear()
         duplicateExtractionsByHost.clear()
+        consecutiveDuplicateContentByHost.clear()
         ledger = TaskExecutionLedger(updatedAt = clock())
     }
 
@@ -99,7 +112,7 @@ class ResearchOrchestrator(
         }
 
         val existingIdx = ledger.visitedSources.indexOfFirst { it.url == url || (it.host == host && it.tabIndex == tabIndex && tabIndex >= 0) }
-        val freshnessNote = detectFreshnessMismatch(ledger.mainObjective, url, title)
+        val freshnessNote = detectSourceWarnings(ledger.mainObjective, ledger.constraints, url, title)
         val updatedSources = ledger.visitedSources.toMutableList()
         if (existingIdx >= 0) {
             val prev = updatedSources[existingIdx]
@@ -250,20 +263,22 @@ class ResearchOrchestrator(
     }
 
     /**
-     * Prevents getting trapped on a single already-inspected non-official host
-     * or looping on near-duplicate extractions before distinct source diversity is met.
+     * Prevents getting trapped on blocked sources, repeated identical content,
+     * or repeated near-duplicate queries — while still allowing distinct section
+     * or missing-field extractions that return new information from an inspected source.
      */
     fun checkExtractionAllowed(url: String, query: String): ExtractionGateDecision {
         val host = extractHost(url)
         if (host.isBlank() || isSearchEngineUrl(url, host)) {
             return ExtractionGateDecision(allowed = true)
         }
-        val queryTokens = DocumentExtractionRouter.extractKeywords(query).toSet()
+        val queryTokens = normalizedQueryTokens(query)
         val priorQueries = extractionQueriesByHost[host].orEmpty()
         val isNearDuplicateQuery = queryTokens.isNotEmpty() && priorQueries.any { prev ->
-            jaccardSimilarity(queryTokens, prev) >= 0.70
+            jaccardSimilarity(queryTokens, prev) >= NEAR_DUPLICATE_QUERY_THRESHOLD
         }
         val dupCount = duplicateExtractionsByHost[host] ?: 0
+        val consecutiveDupContent = consecutiveDuplicateContentByHost[host] ?: 0
         val src = ledger.visitedSources.firstOrNull { it.host == host }
         if (src != null && src.isBlocked) {
             return ExtractionGateDecision(
@@ -274,21 +289,26 @@ class ResearchOrchestrator(
         }
         val needsMoreHosts = ledger.isMultiSiteResearch && ledger.inspectedHosts.size < minDistinctSources
 
-        if (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer) {
-            if (isNearDuplicateQuery || dupCount >= 2 || src.extractionCount >= 3) {
-                val hint = nextRequiredSourceAction()
-                return ExtractionGateDecision(
-                    allowed = false,
-                    reason = "Source '$host' is already inspected (${src.extractionCount}x, duplicates=$dupCount). Leave this domain to meet the $minDistinctSources-source requirement.",
-                    recommendedAction = hint
-                )
-            }
+        if (consecutiveDupContent >= 2) {
+            return ExtractionGateDecision(
+                allowed = false,
+                reason = "Source '$host' returned identical duplicate content ${consecutiveDupContent}x in a row. Stop re-extracting here and move to another section or domain.",
+                recommendedAction = nextRequiredSourceAction()
+            )
         }
-        if (isNearDuplicateQuery && dupCount >= 1) {
+        if (isNearDuplicateQuery && (dupCount >= 1 || (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer))) {
             return ExtractionGateDecision(
                 allowed = false,
                 reason = "Near-duplicate extraction query on '$host'. Use a different missing-field keyword or switch to another source.",
                 recommendedAction = nextRequiredSourceAction()
+            )
+        }
+        if (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer && src.extractionCount >= 8) {
+            val hint = nextRequiredSourceAction()
+            return ExtractionGateDecision(
+                allowed = false,
+                reason = "Source '$host' reached max safe extraction cap (${src.extractionCount}x) while distinct coverage is incomplete. Move to another domain to meet the $minDistinctSources-source requirement.",
+                recommendedAction = hint
             )
         }
         return ExtractionGateDecision(allowed = true)
@@ -296,30 +316,50 @@ class ResearchOrchestrator(
 
     /**
      * Records an extraction attempt's content fingerprint and query tokens per host.
-     * Returns true if the content or query is a duplicate/near-duplicate of a prior attempt on this host.
+     * Distinguishes NEW_CONTENT, DUPLICATE_QUERY (same query, fresh content),
+     * and DUPLICATE_CONTENT (identical extracted text).
      */
-    fun recordExtractionAttempt(url: String, query: String, excerpt: String): Boolean {
+    fun recordExtractionAttemptDetailed(url: String, query: String, excerpt: String): ExtractionOutcome {
         val host = extractHost(url)
-        if (host.isBlank()) return false
+        if (host.isBlank()) return ExtractionOutcome.NEW_CONTENT
         val normalizedExcerpt = excerpt.replace(Regex("\\s+"), " ").trim().lowercase().take(500)
         val contentHash = normalizedExcerpt.hashCode()
         val seenHashes = extractionHashesByHost.getOrPut(host) { mutableSetOf() }
         val hashDup = normalizedExcerpt.isNotEmpty() && !seenHashes.add(contentHash)
 
-        val queryTokens = DocumentExtractionRouter.extractKeywords(query).toSet()
+        val queryTokens = normalizedQueryTokens(query)
         val seenQueries = extractionQueriesByHost.getOrPut(host) { mutableListOf() }
-        val queryDup = queryTokens.isNotEmpty() && seenQueries.any { jaccardSimilarity(queryTokens, it) >= 0.70 }
+        val queryDup = queryTokens.isNotEmpty() && seenQueries.any {
+            jaccardSimilarity(queryTokens, it) >= NEAR_DUPLICATE_QUERY_THRESHOLD
+        }
         if (queryTokens.isNotEmpty() && !queryDup) {
             seenQueries.add(queryTokens)
-            while (seenQueries.size > 16) seenQueries.removeAt(0)
+            while (seenQueries.size > 24) seenQueries.removeAt(0)
         }
 
-        val isDup = hashDup || queryDup
-        if (isDup) {
-            duplicateExtractionsByHost[host] = (duplicateExtractionsByHost[host] ?: 0) + 1
+        return when {
+            hashDup -> {
+                consecutiveDuplicateContentByHost[host] = (consecutiveDuplicateContentByHost[host] ?: 0) + 1
+                duplicateExtractionsByHost[host] = (duplicateExtractionsByHost[host] ?: 0) + 1
+                ExtractionOutcome.DUPLICATE_CONTENT
+            }
+            queryDup -> {
+                consecutiveDuplicateContentByHost[host] = 0
+                duplicateExtractionsByHost[host] = (duplicateExtractionsByHost[host] ?: 0) + 1
+                ExtractionOutcome.DUPLICATE_QUERY
+            }
+            else -> {
+                consecutiveDuplicateContentByHost[host] = 0
+                ExtractionOutcome.NEW_CONTENT
+            }
         }
-        return isDup
     }
+
+    /**
+     * Legacy boolean wrapper returning true if the extraction was a duplicate content or duplicate query.
+     */
+    fun recordExtractionAttempt(url: String, query: String, excerpt: String): Boolean =
+        recordExtractionAttemptDetailed(url, query, excerpt) != ExtractionOutcome.NEW_CONTENT
 
     /**
      * Marks a website as inspected ONLY after its actual content has been accessed/extracted.
@@ -417,7 +457,8 @@ class ResearchOrchestrator(
         val idx = records.indexOfFirst { it.name.equals(cleanProduct, ignoreCase = true) }
         val existing = if (idx >= 0) records[idx] else ProductRecord(name = cleanProduct)
         val nextOfficial = if (isOfficialHost(extractHost(cleanUrl))) cleanUrl else existing.officialSourceUrl
-        val updated = existing.withField(normalizedField, spec).copy(officialSourceUrl = nextOfficial)
+        val merged = existing.withField(normalizedField, spec).copy(officialSourceUrl = nextOfficial)
+        val updated = validateProductConstraints(merged, ledger.constraints)
         if (idx >= 0) records[idx] = updated else records.add(updated)
 
         val facts = ledger.extractedFacts.toMutableList()
@@ -539,9 +580,10 @@ class ResearchOrchestrator(
 
     /**
      * Generates targeted missing-field search queries instead of requesting full-article re-extractions.
+     * Excludes products rejected by purchasing constraints.
      */
     fun buildMissingFieldQueries(): List<String> = buildList {
-        for (record in ledger.productRecords) {
+        for (record in ledger.qualifyingProducts) {
             for (field in record.missingFields()) {
                 add("${record.name} $field official specs")
             }
@@ -549,38 +591,107 @@ class ResearchOrchestrator(
     }
 
     /**
-     * Builds a structured comparison table/report honoring exact verification statuses.
+     * Computes factual task completion readiness strictly from verified ledger state,
+     * never from reaching the end of a planner workflow.
+     */
+    fun auditCompletionReadiness(): TaskCompletionAudit {
+        val qualifying = ledger.qualifyingProducts
+        val rejected = ledger.rejectedProducts
+        val inspectedCount = ledger.inspectedHosts.size
+        val constraints = ledger.constraints
+        val hasOfficialSource = ledger.visitedSources.any { it.isOfficialManufacturer && it.contentInspected } ||
+            qualifying.any { it.officialSourceUrl.isNotBlank() }
+
+        val verifiedUnderBudgetCount = if (constraints.maxPrice != null) {
+            qualifying.count { p ->
+                p.price.isVerified && (p.parsedPriceAmount()?.let { it <= constraints.maxPrice } == true)
+            }
+        } else {
+            qualifying.count { it.price.isVerified }
+        }
+
+        val missingReasons = buildList {
+            if (ledger.isMultiSiteResearch && inspectedCount < minDistinctSources) {
+                add("Only $inspectedCount/$minDistinctSources distinct sources inspected")
+            }
+            if (qualifying.isEmpty()) {
+                add("No qualifying products registered in research ledger (products=0)")
+            } else if (qualifying.size < constraints.minProductCount) {
+                add("Only ${qualifying.size}/${constraints.minProductCount} qualifying product(s) registered")
+            }
+            if (constraints.maxPrice != null && verifiedUnderBudgetCount == 0) {
+                add("No qualifying product has a verified price <= ${constraints.currencySymbol}${formatAmount(constraints.maxPrice)}")
+            }
+            if (ledger.isMultiSiteResearch && !hasOfficialSource) {
+                add("No official manufacturer source inspected/verified")
+            }
+        }
+
+        return TaskCompletionAudit(
+            passed = missingReasons.isEmpty(),
+            qualifyingProductCount = qualifying.size,
+            verifiedUnderBudgetCount = verifiedUnderBudgetCount,
+            rejectedProductCount = rejected.size,
+            inspectedSourceCount = inspectedCount,
+            hasOfficialSource = hasOfficialSource,
+            missingReasons = missingReasons
+        )
+    }
+
+    /**
+     * Builds a structured comparison table/report honoring exact verification statuses
+     * and constraint rejections.
      */
     fun generateComparisonReport(): String {
+        val audit = auditCompletionReadiness()
         val sb = StringBuilder()
         sb.appendLine("# Research Comparison Report")
         sb.appendLine("Objective: ${ledger.mainObjective}")
+        if (ledger.constraints.hasAny) {
+            sb.appendLine("Constraints: ${ledger.constraints.summary()}")
+        }
+        sb.appendLine("Completion Audit: ${if (audit.passed) "PASSED" else "INCOMPLETE (${audit.missingSummary})"}")
         sb.appendLine("Distinct Sources Opened: ${ledger.distinctHosts.size} | Inspected: ${ledger.inspectedHosts.size} | Blocked: ${ledger.blockedSources.size}")
         if (ledger.blockedSources.isNotEmpty()) {
             sb.appendLine("Blocked Sources (excluded): ${ledger.blockedSources.joinToString(", ") { "${it.host} (${it.blockedReason})" }}")
         }
-        val staleSources = ledger.visitedSources.filter { it.freshnessNote.isNotBlank() }
+        val staleSources = ledger.visitedSources.filter { it.freshnessNote.contains("STALE_YEAR") }
         if (staleSources.isNotEmpty()) {
             sb.appendLine("Freshness Warnings: ${staleSources.joinToString("; ") { "${it.host}: ${it.freshnessNote}" }}")
+        }
+        val scopeMismatchSources = ledger.visitedSources.filter { it.freshnessNote.contains("SCOPE_MISMATCH") && !it.freshnessNote.contains("STALE_YEAR") }
+        if (scopeMismatchSources.isNotEmpty()) {
+            sb.appendLine("Scope Warnings: ${scopeMismatchSources.joinToString("; ") { "${it.host}: ${it.freshnessNote}" }}")
         }
         sb.appendLine()
         if (ledger.productRecords.isEmpty()) {
             sb.appendLine("No structured product records collected.")
         } else {
-            ledger.productRecords.forEach { p ->
-                sb.appendLine("## ${p.name}")
-                ProductRecord.REQUIRED_SPEC_FIELDS.forEach { field ->
-                    val spec = p.fieldByName(field)
-                    if (spec == null || !spec.isKnown) {
-                        sb.appendLine("- $field: MISSING [PENDING]")
-                    } else {
-                        val badge = if (spec.isVerified) "[VERIFIED]" else "[UNVERIFIED]"
-                        val src = if (spec.sourceUrl.isNotBlank()) " (${spec.sourceUrl})" else ""
-                        sb.appendLine("- $field: ${spec.value} $badge$src")
+            val qualifying = ledger.qualifyingProducts
+            val rejected = ledger.rejectedProducts
+            if (qualifying.isNotEmpty()) {
+                qualifying.forEach { p ->
+                    sb.appendLine("## ${p.name}")
+                    ProductRecord.REQUIRED_SPEC_FIELDS.forEach { field ->
+                        val spec = p.fieldByName(field)
+                        if (spec == null || !spec.isKnown) {
+                            sb.appendLine("- $field: MISSING [PENDING]")
+                        } else {
+                            val badge = if (spec.isVerified) "[VERIFIED]" else "[UNVERIFIED]"
+                            val src = if (spec.sourceUrl.isNotBlank()) " (${spec.sourceUrl})" else ""
+                            sb.appendLine("- $field: ${spec.value} $badge$src")
+                        }
                     }
+                    if (p.officialSourceUrl.isNotBlank()) {
+                        sb.appendLine("- official_source: ${p.officialSourceUrl}")
+                    }
+                    sb.appendLine()
                 }
-                if (p.officialSourceUrl.isNotBlank()) {
-                    sb.appendLine("- official_source: ${p.officialSourceUrl}")
+            }
+            if (rejected.isNotEmpty()) {
+                sb.appendLine("## Rejected (Failed Constraints)")
+                rejected.forEach { p ->
+                    sb.appendLine("- ${p.name}: [REJECTED: ${p.constraintStatus}] ${p.rejectedReason}")
                 }
                 sb.appendLine()
             }
@@ -598,12 +709,15 @@ class ResearchOrchestrator(
         val completed = ledger.completedPhases.toMutableSet()
         val distinctCount = ledger.distinctHosts.size
         val inspectedCount = ledger.inspectedHosts.size
-        val hasProducts = ledger.productRecords.isNotEmpty()
-        val hasMissingFields = ledger.productRecords.any { it.missingFields().isNotEmpty() }
-        val hasOfficialSource = ledger.visitedSources.any { it.isOfficialManufacturer && it.contentInspected }
-        val allVerified = hasProducts && ledger.productRecords.all {
+        val qualifying = ledger.qualifyingProducts
+        val hasProducts = qualifying.isNotEmpty()
+        val hasMissingFields = qualifying.any { it.missingFields().isNotEmpty() }
+        val hasOfficialSource = ledger.visitedSources.any { it.isOfficialManufacturer && it.contentInspected } ||
+            qualifying.any { it.officialSourceUrl.isNotBlank() }
+        val allVerified = hasProducts && qualifying.all {
             it.missingFields().isEmpty() && it.unverifiedFields().isEmpty()
         }
+        val audit = auditCompletionReadiness()
 
         val nextPhase = when {
             distinctCount == 0 -> ResearchPhase.PHASE_A_SEARCH
@@ -642,7 +756,7 @@ class ResearchOrchestrator(
                 )
                 ResearchPhase.PHASE_E_FILL_GAPS
             }
-            !allVerified -> {
+            !allVerified || !audit.passed -> {
                 completed.addAll(
                     listOf(
                         ResearchPhase.PHASE_A_SEARCH,
@@ -669,8 +783,8 @@ class ResearchOrchestrator(
             }
         }
 
-        // Never regress back to an already-completed phase.
-        val resolvedPhase = if (nextPhase.order < ledger.researchPhase.order && nextPhase in completed) {
+        // Never regress back to an already-completed phase, except when completion audit fails.
+        val resolvedPhase = if (nextPhase.order < ledger.researchPhase.order && nextPhase in completed && audit.passed) {
             ledger.researchPhase
         } else {
             nextPhase
@@ -691,7 +805,7 @@ class ResearchOrchestrator(
     }
 
     private fun recomputeMissingInfo(records: List<ProductRecord>): List<String> = buildList {
-        for (r in records) {
+        for (r in records.filter { !it.isRejected }) {
             val missing = r.missingFields()
             if (missing.isNotEmpty()) {
                 add("${r.name}: missing ${missing.joinToString(", ")}")
@@ -716,25 +830,72 @@ class ResearchOrchestrator(
             }
             return "Search for alternative working websites (have ${ledger.inspectedHosts.size}/$minDistinctSources inspected; skip ${ledger.deadUrls.size} dead & ${blockedHosts.size} blocked source(s))."
         }
+        val constraints = ledger.constraints
+        if (ledger.qualifyingProducts.isEmpty()) {
+            val constraintLabel = constraints.summary().ifBlank { "task requirements" }
+            return "Call record_product_spec for qualifying products matching constraints ($constraintLabel) before completing."
+        }
         val gapQueries = buildMissingFieldQueries()
         if (gapQueries.isNotEmpty()) {
             return "Search specifically for missing field: '${gapQueries.first()}' (prefer official manufacturer page)."
         }
-        val unverified = ledger.productRecords.firstOrNull { it.unverifiedFields().isNotEmpty() }
+        val unverified = ledger.qualifyingProducts.firstOrNull { it.unverifiedFields().isNotEmpty() }
         if (unverified != null) {
             return "Verify ${unverified.name} field(s) [${unverified.unverifiedFields().joinToString(", ")}] against an official manufacturer page with matching evidence text."
+        }
+        val maxPrice = constraints.maxPrice
+        if (maxPrice != null && ledger.qualifyingProducts.none { it.price.isVerified && (it.parsedPriceAmount()?.let { p -> p <= maxPrice } == true) }) {
+            return "Verify a qualifying product price <= ${constraints.currencySymbol}${formatAmount(maxPrice)} with official source URL and verbatim evidence."
+        }
+        if (ledger.visitedSources.none { it.isOfficialManufacturer && it.contentInspected } &&
+            ledger.qualifyingProducts.none { it.officialSourceUrl.isNotBlank() }
+        ) {
+            val firstProduct = ledger.qualifyingProducts.first().name
+            return "Search and inspect an official manufacturer page for '$firstProduct' to verify specifications."
         }
         return "Call get_research_status and complete_task with the final comparison report."
     }
 
-    private fun detectFreshnessMismatch(objective: String, url: String, title: String): String {
+    private fun detectSourceWarnings(
+        objective: String,
+        constraints: ResearchConstraints,
+        url: String,
+        title: String
+    ): String {
+        val warnings = mutableListOf<String>()
         val goalYears = YEAR_REGEX.findAll(objective).mapNotNull { it.value.toIntOrNull() }.toSet()
-        val targetYear = goalYears.maxOrNull() ?: return ""
+        val targetYear = goalYears.maxOrNull()
         val combined = "$title $url"
-        val sourceYears = YEAR_REGEX.findAll(combined).mapNotNull { it.value.toIntOrNull() }.toSet()
-        if (sourceYears.isEmpty() || targetYear in sourceYears) return ""
-        val newestSourceYear = sourceYears.filter { it < targetYear }.maxOrNull() ?: return ""
-        return "STALE_YEAR:$newestSourceYear vs $targetYear"
+        if (targetYear != null) {
+            val sourceYears = YEAR_REGEX.findAll(combined).mapNotNull { it.value.toIntOrNull() }.toSet()
+            if (sourceYears.isNotEmpty() && targetYear !in sourceYears) {
+                val newestSourceYear = sourceYears.filter { it < targetYear }.maxOrNull()
+                if (newestSourceYear != null) {
+                    warnings.add("STALE_YEAR:$newestSourceYear vs $targetYear")
+                }
+            }
+        }
+        if (constraints.maxPrice != null) {
+            val host = extractHost(url)
+            val lower = combined.lowercase()
+            val looksLikeGeneralList = GENERAL_LIST_REGEX.containsMatchIn(lower)
+            val hasBudgetSignal = BUDGET_SIGNAL_REGEX.containsMatchIn(lower) ||
+                PRICE_IN_TITLE_REGEX.findAll(lower).any { match ->
+                    match.groupValues[1].replace(",", "").toDoubleOrNull()?.let { it <= constraints.maxPrice } == true
+                }
+            if (looksLikeGeneralList && !hasBudgetSignal && !isOfficialHost(host)) {
+                warnings.add("SCOPE_MISMATCH:not-budget")
+            }
+        }
+        return warnings.joinToString("; ")
+    }
+
+    private fun normalizedQueryTokens(query: String): Set<String> {
+        val trimmed = query.trim().lowercase()
+        if (PAGE_OFFSET_QUERY_REGEX.matches(trimmed)) {
+            return setOf(trimmed)
+        }
+        return DocumentExtractionRouter.extractKeywords(query).toSet()
     }
 
     private fun refreshNextDirective() {
@@ -780,7 +941,94 @@ class ResearchOrchestrator(
     }
 
     companion object {
+        internal const val NEAR_DUPLICATE_QUERY_THRESHOLD = 0.78
+
         private val YEAR_REGEX = Regex("""\b(202[0-9]|203[0-5])\b""")
+        private val MAX_PRICE_REGEX = Regex(
+            """(?:under|below|less\s+than|max(?:imum)?|up\s+to|budget(?:\s+of)?|<=?)\s*([$€£])?\s*(\d{2,5}(?:[.,]\d{1,2})?)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val PRODUCT_COUNT_REGEX = Regex(
+            """\b(two|three|four|five|six|[2-6])[\s-]+(?:best\s+)?(?:android\s+|budget\s+|cheap\s+)?(?:phones?|smartphones?|devices?|models?|products?|laptops?|tablets?)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val FOLDABLE_REGEX = Regex("""\b(fold\d*|flip\d*|razr\s+ultra|galaxy\s+z|z\s+fold|z\s+flip)\b""", RegexOption.IGNORE_CASE)
+        private val FLAGSHIP_REGEX = Regex("""\b(s2\d\s+ultra|ultra\b|pro\s+max\b)\b""", RegexOption.IGNORE_CASE)
+        private val NON_ANDROID_REGEX = Regex("""\b(iphone|ios\b|ipad)\b""", RegexOption.IGNORE_CASE)
+        private val GENERAL_LIST_REGEX = Regex("""\b(best\s+(?:android\s+)?phones?|best\s+smartphones?|top\s+phones?)\b""", RegexOption.IGNORE_CASE)
+        private val BUDGET_SIGNAL_REGEX = Regex("""\b(budget|cheap|under|affordable|inexpensive|mid-?range|value|sub-?\$?\d{2,3})\b""", RegexOption.IGNORE_CASE)
+        private val PRICE_IN_TITLE_REGEX = Regex("""[$€£]\s*(\d{2,4}(?:,\d{3})?)""")
+        private val PAGE_OFFSET_QUERY_REGEX = Regex("""^page:\d+$""")
+
+        fun formatAmount(amount: Double): String =
+            if (amount % 1.0 == 0.0) amount.toInt().toString() else amount.toString()
+
+        fun parseConstraints(goal: String): ResearchConstraints {
+            val lower = goal.lowercase()
+            val priceMatch = MAX_PRICE_REGEX.find(goal)
+            val currencySymbol = priceMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "$"
+            val maxPrice = priceMatch?.groupValues?.getOrNull(2)?.replace(",", "")?.toDoubleOrNull()
+            val targetYear = YEAR_REGEX.findAll(goal).mapNotNull { it.value.toIntOrNull() }.maxOrNull()
+            val requiredCategory = when {
+                lower.contains("android") -> "android"
+                lower.contains("iphone") || lower.contains("ios ") -> "ios"
+                else -> ""
+            }
+            val asksForFoldable = lower.contains("foldable") || lower.contains("fold ") || lower.contains("flip ")
+            val excludeFoldables = maxPrice != null && maxPrice <= 450.0 && !asksForFoldable
+            val countToken = PRODUCT_COUNT_REGEX.find(lower)?.groupValues?.getOrNull(1)
+            val minProductCount = when (countToken) {
+                "two", "2" -> 2
+                "three", "3" -> 3
+                "four", "4" -> 4
+                "five", "5" -> 5
+                "six", "6" -> 6
+                else -> 1
+            }
+            return ResearchConstraints(
+                maxPrice = maxPrice,
+                currencySymbol = currencySymbol,
+                targetYear = targetYear,
+                requiredCategory = requiredCategory,
+                excludeFoldables = excludeFoldables,
+                minProductCount = minProductCount
+            )
+        }
+
+        fun validateProductConstraints(
+            record: ProductRecord,
+            constraints: ResearchConstraints
+        ): ProductRecord {
+            if (!constraints.hasAny) {
+                return record.copy(constraintStatus = "OK", rejectedReason = "")
+            }
+            val parsedPrice = record.parsedPriceAmount()
+            if (constraints.maxPrice != null && parsedPrice != null && parsedPrice > constraints.maxPrice) {
+                return record.copy(
+                    constraintStatus = "VIOLATES_MAX_PRICE",
+                    rejectedReason = "Price ${constraints.currencySymbol}${formatAmount(parsedPrice)} exceeds max ${constraints.currencySymbol}${formatAmount(constraints.maxPrice)}"
+                )
+            }
+            if (constraints.excludeFoldables && FOLDABLE_REGEX.containsMatchIn(record.name)) {
+                return record.copy(
+                    constraintStatus = "WRONG_CATEGORY",
+                    rejectedReason = "Foldable device excluded under budget constraint"
+                )
+            }
+            if (constraints.maxPrice != null && constraints.maxPrice <= 450.0 && FLAGSHIP_REGEX.containsMatchIn(record.name)) {
+                return record.copy(
+                    constraintStatus = "WRONG_CATEGORY",
+                    rejectedReason = "Flagship Ultra/Pro Max excluded under budget constraint"
+                )
+            }
+            if (constraints.requiredCategory == "android" && NON_ANDROID_REGEX.containsMatchIn(record.name)) {
+                return record.copy(
+                    constraintStatus = "WRONG_CATEGORY",
+                    rejectedReason = "Non-Android device"
+                )
+            }
+            return record.copy(constraintStatus = "OK", rejectedReason = "")
+        }
 
         fun isMultiSiteResearchGoal(goal: String): Boolean {
             val lower = goal.lowercase()

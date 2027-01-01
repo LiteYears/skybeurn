@@ -371,6 +371,9 @@ class AiProviderClient(
                     "Upstream API outage (HTTP 503): the provider's content safety screening service is temporarily unavailable. " +
                         "This is a known server-side issue on NVIDIA NIM endpoints (especially with screenshots or long contexts). " +
                         "Try disabling Visual Grounding, switching models, or using another OpenAI-compatible endpoint (OpenRouter, Groq, OpenAI, or Ollama) in Settings."
+                code == 401 || code == 403 ->
+                    "Provider Authorization Error (HTTP $code): API key or model access rejected ($rawMessage). " +
+                        "This is a provider auth/entitlement issue, not a browser failure — check your API key or switch models in Settings."
                 code == 400 && rawMessage.contains("thinking", ignoreCase = true) && rawMessage.contains("tool_choice", ignoreCase = true) ->
                     "API HTTP 400 (model compatibility): $rawMessage. Use compatible tool_choice ('auto' or omit) or disable thinking mode for forced tool turns."
                 else -> "API HTTP $code: $rawMessage"

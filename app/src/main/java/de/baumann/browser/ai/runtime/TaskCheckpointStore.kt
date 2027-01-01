@@ -13,6 +13,7 @@ import de.baumann.browser.ai.model.ExtractedFact
 import de.baumann.browser.ai.model.FailedOperationRecord
 import de.baumann.browser.ai.model.ProductRecord
 import de.baumann.browser.ai.model.ProductSpecField
+import de.baumann.browser.ai.model.ResearchConstraints
 import de.baumann.browser.ai.model.ResearchPhase
 import de.baumann.browser.ai.model.TaskExecutionLedger
 import de.baumann.browser.ai.model.VisitedSource
@@ -231,6 +232,8 @@ class TaskCheckpointStore(private val storageFile: File) {
                     .put("display", serializeSpec(p.display))
                     .put("officialSourceUrl", p.officialSourceUrl)
                     .put("notes", p.notes)
+                    .put("constraintStatus", p.constraintStatus)
+                    .put("rejectedReason", p.rejectedReason)
             )
         }
 
@@ -274,6 +277,14 @@ class TaskCheckpointStore(private val storageFile: File) {
             )
         }
 
+        val constraintsObj = JSONObject()
+            .put("currencySymbol", ledger.constraints.currencySymbol)
+            .put("requiredCategory", ledger.constraints.requiredCategory)
+            .put("excludeFoldables", ledger.constraints.excludeFoldables)
+            .put("minProductCount", ledger.constraints.minProductCount)
+        ledger.constraints.maxPrice?.let { constraintsObj.put("maxPrice", it) }
+        ledger.constraints.targetYear?.let { constraintsObj.put("targetYear", it) }
+
         return JSONObject()
             .put("mainObjective", ledger.mainObjective)
             .put("isMultiSiteResearch", ledger.isMultiSiteResearch)
@@ -289,6 +300,7 @@ class TaskCheckpointStore(private val storageFile: File) {
             .put("deadUrls", deadUrlsObj)
             .put("candidateUrls", JSONArray(ledger.candidateUrls))
             .put("nextDirective", ledger.nextDirective)
+            .put("constraints", constraintsObj)
             .put("researchPhase", ledger.researchPhase.name)
             .put("completedPhases", JSONArray(ledger.completedPhases.map { it.name }))
             .put("budgetCounters", budgetObj)
@@ -359,7 +371,9 @@ class TaskCheckpointStore(private val storageFile: File) {
                     battery = deserializeSpec(p.optJSONObject("battery")),
                     display = deserializeSpec(p.optJSONObject("display")),
                     officialSourceUrl = p.optString("officialSourceUrl"),
-                    notes = p.optString("notes")
+                    notes = p.optString("notes"),
+                    constraintStatus = p.optString("constraintStatus", "OK").ifBlank { "OK" },
+                    rejectedReason = p.optString("rejectedReason")
                 )
             )
         }
@@ -427,6 +441,20 @@ class TaskCheckpointStore(private val storageFile: File) {
             )
         }
 
+        val constraintsObj = obj.optJSONObject("constraints")
+        val constraints = if (constraintsObj != null) {
+            ResearchConstraints(
+                maxPrice = if (constraintsObj.has("maxPrice") && !constraintsObj.isNull("maxPrice")) constraintsObj.optDouble("maxPrice") else null,
+                currencySymbol = constraintsObj.optString("currencySymbol", "$").ifBlank { "$" },
+                targetYear = if (constraintsObj.has("targetYear") && !constraintsObj.isNull("targetYear")) constraintsObj.optInt("targetYear") else null,
+                requiredCategory = constraintsObj.optString("requiredCategory"),
+                excludeFoldables = constraintsObj.optBoolean("excludeFoldables", false),
+                minProductCount = constraintsObj.optInt("minProductCount", 1).coerceAtLeast(1)
+            )
+        } else {
+            ResearchConstraints()
+        }
+
         return TaskExecutionLedger(
             mainObjective = obj.optString("mainObjective"),
             isMultiSiteResearch = obj.optBoolean("isMultiSiteResearch", false),
@@ -442,6 +470,7 @@ class TaskCheckpointStore(private val storageFile: File) {
             deadUrls = deadUrls,
             candidateUrls = readStringList("candidateUrls"),
             nextDirective = obj.optString("nextDirective"),
+            constraints = constraints,
             researchPhase = enumOrDefault(obj.optString("researchPhase"), ResearchPhase.PHASE_A_SEARCH),
             completedPhases = completedPhases,
             budgetCounters = budgetCounters,

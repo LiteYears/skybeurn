@@ -30,6 +30,7 @@ Rules:
    - `NEW_TAB` = tab opened (action success), NOT inspected (research success). Only successful extraction counts as inspected.
    - Never retry `DEAD/FAILED URLs` or `BLOCKED` sources. Leave inspected non-official sites while `inspected < 4`.
    - Flag stale-year sources (e.g. 2025 article for a 2026 request) and prefer official manufacturer pages.
+   - Strictly obey `CONSTRAINTS` (max price, category, no foldables/flagships). Never use overall flagship rankings as evidence for budget requests. Call `record_product_spec` for qualifying products before `complete_task` (`products=0` is rejected).
    - Never mark `verified=true` without matching evidence text + working non-search source URL.
    - Phases: A Search -> B Open 4 distinct domains -> C Inspect each -> D Identify gaps -> E Fill gaps/official specs -> F Verify -> G `get_research_status` + `complete_task`.
 7. Efficiency: Do NOT call `read_page` right after `navigate`/`click_element`/`scroll` (fresh DOM is attached). Do NOT repeat `wait_for_idle` when stable. Respect `BUDGET ALERTS`.

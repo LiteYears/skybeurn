@@ -1544,10 +1544,17 @@ class BrowserAutomationEngine(
         }
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
-        val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
+        val outcome = researchOrchestrator?.recordExtractionAttemptDetailed(url, cleanQuery, excerpt)
+            ?: de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT
+        val isDupContent = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT
+        val isDupQuery = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
         researchOrchestrator?.recordEvidence(url, cleanQuery, sectionHeading, excerpt)
-        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        val dupNote = when (outcome) {
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT -> " [DUPLICATE_CONTENT — identical text already seen]"
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY -> " [DUPLICATE_QUERY — new content returned]"
+            de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT -> ""
+        }
         val anchorNote = if (sectionHeading.isNotBlank()) " [Section: '$sectionHeading']" else ""
         return ActionResult.Success(
             summary = "Found $matchCount matching blocks ($charCount chars)$anchorNote for [${keywords.take(5).joinToString(", ")}]$dupNote: ${excerpt.take(180)}",
@@ -1561,7 +1568,9 @@ class BrowserAutomationEngine(
                 "sectionHeading" to sectionHeading,
                 "sectionSelector" to sectionSelector,
                 "keywords" to keywords.joinToString(","),
-                "duplicate" to isDup.toString(),
+                "duplicate" to isDupContent.toString(),
+                "duplicateQuery" to isDupQuery.toString(),
+                "extractionOutcome" to outcome.name,
                 "excerpt" to excerpt
             )
         )
@@ -1817,11 +1826,18 @@ class BrowserAutomationEngine(
         }
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
-        val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
+        val outcome = researchOrchestrator?.recordExtractionAttemptDetailed(url, cleanQuery, excerpt)
+            ?: de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT
+        val isDupContent = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT
+        val isDupQuery = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
         researchOrchestrator?.recordEvidence(url, cleanQuery, targetHeading, excerpt)
 
-        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        val dupNote = when (outcome) {
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT -> " [DUPLICATE_CONTENT — identical text already seen]"
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY -> " [DUPLICATE_QUERY — new content returned]"
+            de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT -> ""
+        }
         val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
         return ActionResult.Success(
             summary = "Extracted $charCount chars section='$targetHeading' ($startOffset..$endOffset)$truncTag$dupNote: ${excerpt.take(180)}",
@@ -1835,7 +1851,9 @@ class BrowserAutomationEngine(
                 "startOffset" to startOffset.toString(),
                 "endOffset" to endOffset.toString(),
                 "truncated" to truncated.toString(),
-                "duplicate" to isDup.toString(),
+                "duplicate" to isDupContent.toString(),
+                "duplicateQuery" to isDupQuery.toString(),
+                "extractionOutcome" to outcome.name,
                 "excerpt" to excerpt
             )
         )
@@ -1974,11 +1992,18 @@ class BrowserAutomationEngine(
         }
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
-        val isDup = researchOrchestrator?.recordExtractionAttempt(url, "page:$safeOffset", excerpt) == true
+        val outcome = researchOrchestrator?.recordExtractionAttemptDetailed(url, "page:$safeOffset", excerpt)
+            ?: de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT
+        val isDupContent = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT
+        val isDupQuery = outcome == de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
         researchOrchestrator?.recordEvidence(url, "page:$safeOffset", title, excerpt)
         val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
-        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        val dupNote = when (outcome) {
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_CONTENT -> " [DUPLICATE_CONTENT — identical text already seen]"
+            de.baumann.browser.ai.model.ExtractionOutcome.DUPLICATE_QUERY -> " [DUPLICATE_QUERY — new content returned]"
+            de.baumann.browser.ai.model.ExtractionOutcome.NEW_CONTENT -> ""
+        }
         return ActionResult.Success(
             summary = "Extracted $charCount chars scope=page ($startOffset..$endOffset)$truncTag$dupNote: ${excerpt.take(180)}",
             data = mapOf(
@@ -1990,7 +2015,9 @@ class BrowserAutomationEngine(
                 "startOffset" to startOffset.toString(),
                 "endOffset" to endOffset.toString(),
                 "truncated" to truncated.toString(),
-                "duplicate" to isDup.toString(),
+                "duplicate" to isDupContent.toString(),
+                "duplicateQuery" to isDupQuery.toString(),
+                "extractionOutcome" to outcome.name,
                 "excerpt" to excerpt
             )
         )
