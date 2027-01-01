@@ -65,9 +65,19 @@ class AgentCursorView @JvmOverloads constructor(
     }
     private val arrowStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.0f * dp
-        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 1.6f * dp
+        strokeJoin = Paint.Join.MITER
+        strokeMiter = 6f
         color = Color.WHITE
+    }
+    private val hotspotRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * dp
+        color = Color.WHITE
+    }
+    private val hotspotDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0070F3")
     }
     private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -118,7 +128,6 @@ class AgentCursorView @JvmOverloads constructor(
         isClickable = false
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -132,6 +141,12 @@ class AgentCursorView @JvmOverloads constructor(
                 focusRectPaint.alpha = (highlightAlpha * 230).toInt().coerceIn(0, 255)
                 canvas.drawRoundRect(r, 8f * dp, 8f * dp, focusFillPaint)
                 canvas.drawRoundRect(r, 8f * dp, 8f * dp, focusRectPaint)
+                // Draw crisp center crosshair reticle on exact target center
+                val rx = r.centerX()
+                val ry = r.centerY()
+                val arm = 4.5f * dp
+                canvas.drawLine(rx - arm, ry, rx + arm, ry, focusRectPaint)
+                canvas.drawLine(rx, ry - arm, rx, ry + arm, focusRectPaint)
             }
         }
 
@@ -145,29 +160,29 @@ class AgentCursorView @JvmOverloads constructor(
             }
         }
 
-        // 3. Dual-ring expanding click ripple
+        // 3. Dual-ring expanding click ripple centered exactly at the click target
         if (rippleVisible) {
             val inv = 1f - rippleProgress
-            val outerRadius = (10f + rippleProgress * 38f) * dp
-            val innerRadius = (4f + rippleProgress * 18f) * dp
-            rippleFillPaint.alpha = (inv * 70).toInt().coerceIn(0, 255)
-            rippleStrokePaint.alpha = (inv * 240).toInt().coerceIn(0, 255)
+            val outerRadius = (8f + rippleProgress * 36f) * dp
+            val innerRadius = (3f + rippleProgress * 16f) * dp
+            rippleFillPaint.alpha = (inv * 72).toInt().coerceIn(0, 255)
+            rippleStrokePaint.alpha = (inv * 245).toInt().coerceIn(0, 255)
             canvas.drawCircle(rippleX, rippleY, outerRadius, rippleFillPaint)
             canvas.drawCircle(rippleX, rippleY, outerRadius, rippleStrokePaint)
             val prevColor = rippleStrokePaint.color
             val prevWidth = rippleStrokePaint.strokeWidth
             rippleStrokePaint.color = Color.WHITE
             rippleStrokePaint.strokeWidth = 1.6f * dp
-            rippleStrokePaint.alpha = (inv * 220).toInt().coerceIn(0, 255)
+            rippleStrokePaint.alpha = (inv * 230).toInt().coerceIn(0, 255)
             canvas.drawCircle(rippleX, rippleY, innerRadius, rippleStrokePaint)
             rippleStrokePaint.color = prevColor
             rippleStrokePaint.strokeWidth = prevWidth
         }
 
-        // 4. Cursor halo + glowing pointer arrow
+        // 4. Cursor halo + glowing pointer arrow + exact hotspot reticle
         if (cursorAlpha > 0.01f) {
-            haloPaint.alpha = (cursorAlpha * 90).toInt().coerceIn(0, 255)
-            canvas.drawCircle(cursorX, cursorY, 16f * dp * cursorScale, haloPaint)
+            haloPaint.alpha = (cursorAlpha * 82).toInt().coerceIn(0, 255)
+            canvas.drawCircle(cursorX, cursorY, 14f * dp * cursorScale, haloPaint)
 
             canvas.save()
             canvas.translate(cursorX, cursorY)
@@ -175,12 +190,12 @@ class AgentCursorView @JvmOverloads constructor(
 
             arrowPath.reset()
             arrowPath.moveTo(0f, 0f)
-            arrowPath.lineTo(0f, 24f * dp)
-            arrowPath.lineTo(6.4f * dp, 18.2f * dp)
-            arrowPath.lineTo(10.8f * dp, 26.5f * dp)
-            arrowPath.lineTo(14.5f * dp, 24.5f * dp)
-            arrowPath.lineTo(10.1f * dp, 16.4f * dp)
-            arrowPath.lineTo(18.0f * dp, 16.0f * dp)
+            arrowPath.lineTo(0f, 22.5f * dp)
+            arrowPath.lineTo(5.8f * dp, 17.0f * dp)
+            arrowPath.lineTo(9.8f * dp, 24.8f * dp)
+            arrowPath.lineTo(13.2f * dp, 23.0f * dp)
+            arrowPath.lineTo(9.2f * dp, 15.2f * dp)
+            arrowPath.lineTo(16.6f * dp, 14.8f * dp)
             arrowPath.close()
 
             arrowPaint.alpha = (cursorAlpha * 255).toInt().coerceIn(0, 255)
@@ -188,6 +203,12 @@ class AgentCursorView @JvmOverloads constructor(
             canvas.drawPath(arrowPath, arrowPaint)
             canvas.drawPath(arrowPath, arrowStrokePaint)
             canvas.restore()
+
+            // Exact unscaled click hotspot pip anchored directly at (cursorX, cursorY)
+            hotspotRingPaint.alpha = (cursorAlpha * 240).toInt().coerceIn(0, 255)
+            hotspotDotPaint.alpha = (cursorAlpha * 255).toInt().coerceIn(0, 255)
+            canvas.drawCircle(cursorX, cursorY, 2.2f * dp, hotspotDotPaint)
+            canvas.drawCircle(cursorX, cursorY, 3.0f * dp, hotspotRingPaint)
 
             // 5. Compact floating action label pill
             if (labelText.isNotBlank()) {
@@ -215,6 +236,14 @@ class AgentCursorView @JvmOverloads constructor(
         }
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && cursorX >= 0f && cursorY >= 0f) {
+            cursorX = cursorX.coerceIn(0f, w.toFloat())
+            cursorY = cursorY.coerceIn(0f, h.toFloat())
+        }
+    }
+
     /**
      * Smoothly moves the cursor along a human-like curved Bézier trajectory to (targetX, targetY).
      */
@@ -231,8 +260,9 @@ class AgentCursorView @JvmOverloads constructor(
         activeFadeAnimator?.cancel()
         activeMoveAnimator?.cancel()
 
-        val clampedX = targetX.coerceIn(12f * dp, (width - 12f * dp).coerceAtLeast(12f * dp))
-        val clampedY = targetY.coerceIn(12f * dp, (height - 12f * dp).coerceAtLeast(12f * dp))
+        // Clamp strictly to viewport bounds so edge buttons stay visually pixel-accurate.
+        val clampedX = targetX.coerceIn(0f, width.toFloat())
+        val clampedY = targetY.coerceIn(0f, height.toFloat())
 
         if (cursorAlpha < 0.05f || cursorX < 0f || cursorY < 0f) {
             cursorX = width * 0.5f
@@ -240,27 +270,34 @@ class AgentCursorView @JvmOverloads constructor(
         }
         cursorAlpha = 1f
         labelText = label
-        highlightRect = targetBounds
-        highlightAlpha = if (targetBounds != null) 0.35f else 0f
+        highlightRect = targetBounds?.let {
+            RectF(
+                it.left.coerceIn(0f, width.toFloat()),
+                it.top.coerceIn(0f, height.toFloat()),
+                it.right.coerceIn(0f, width.toFloat()),
+                it.bottom.coerceIn(0f, height.toFloat())
+            )
+        }
+        highlightAlpha = if (highlightRect != null) 0.45f else 0f
 
         val startX = cursorX
         val startY = cursorY
         val dist = hypot(clampedX - startX, clampedY - startY)
-        val duration = durationOverrideMs ?: (360L + (dist * 0.55f).toLong()).coerceIn(360L, 780L)
+        val duration = durationOverrideMs ?: (300L + (dist * 0.50f).toLong()).coerceIn(300L, 720L)
 
-        // Subtle perpendicular hand-curve control points
+        // Subtle perpendicular hand-curve control points that settle straight onto target
         val dx = clampedX - startX
         val dy = clampedY - startY
         val normLen = hypot(dx, dy).coerceAtLeast(1f)
         val perpX = -dy / normLen
         val perpY = dx / normLen
         val arcSign = if (Random.nextBoolean()) 1f else -1f
-        val arcMag = (dist * 0.18f).coerceIn(18f * dp, 72f * dp) * arcSign
+        val arcMag = if (dist < 24f * dp) 0f else (dist * 0.14f).coerceIn(12f * dp, 56f * dp) * arcSign
 
         val c1x = startX + dx * 0.28f + perpX * arcMag
         val c1y = startY + dy * 0.28f + perpY * arcMag
-        val c2x = startX + dx * 0.72f + perpX * (arcMag * 0.45f)
-        val c2y = startY + dy * 0.72f + perpY * (arcMag * 0.45f)
+        val c2x = startX + dx * 0.72f + perpX * (arcMag * 0.35f)
+        val c2y = startY + dy * 0.72f + perpY * (arcMag * 0.35f)
 
         trailPoints.clear()
 
@@ -282,20 +319,26 @@ class AgentCursorView @JvmOverloads constructor(
                     cursorX = bx
                     cursorY = by
                     trailPoints.addLast(PointF(bx, by))
-                    while (trailPoints.size > 16) trailPoints.removeFirst()
-                    if (targetBounds != null) {
-                        highlightAlpha = 0.35f + 0.65f * t
+                    while (trailPoints.size > 14) trailPoints.removeFirst()
+                    if (highlightRect != null) {
+                        highlightAlpha = 0.45f + 0.55f * t
                     }
                     invalidate()
                 }
             }
             anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var cancelled = false
                 override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!cancelled) {
+                        cursorX = clampedX
+                        cursorY = clampedY
+                    }
                     trailPoints.clear()
                     invalidate()
                     if (cont.isActive) cont.resume(Unit)
                 }
                 override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
                     if (cont.isActive) cont.resume(Unit)
                 }
             })
@@ -306,10 +349,17 @@ class AgentCursorView @JvmOverloads constructor(
     }
 
     /**
-     * Plays a visible click press-bounce and expanding cyan ripple ring at the current cursor tip.
+     * Plays a visible click press-bounce and expanding cyan ripple ring at the exact target tip.
      */
-    suspend fun playClickRipple() = withContext(Dispatchers.Main.immediate) {
+    suspend fun playClickRipple(
+        anchorX: Float? = null,
+        anchorY: Float? = null
+    ) = withContext(Dispatchers.Main.immediate) {
         activeRippleAnimator?.cancel()
+        if (anchorX != null && anchorY != null && width > 0 && height > 0) {
+            cursorX = anchorX.coerceIn(0f, width.toFloat())
+            cursorY = anchorY.coerceIn(0f, height.toFloat())
+        }
         rippleX = cursorX
         rippleY = cursorY
         rippleVisible = true
@@ -317,7 +367,7 @@ class AgentCursorView @JvmOverloads constructor(
 
         suspendCancellableCoroutine { cont ->
             val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 380L
+                duration = 360L
                 interpolator = DecelerateInterpolator()
                 addUpdateListener { va ->
                     val p = va.animatedValue as Float

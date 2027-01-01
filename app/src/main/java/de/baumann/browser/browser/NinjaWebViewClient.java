@@ -101,6 +101,9 @@ public class NinjaWebViewClient extends WebViewClient {
             if (bannerBlockScript != null) {new Handler().postDelayed(() -> view.evaluateJavascript(bannerBlockScript,null), 50);}
         }
 
+        // Normalize responsive viewport safely once page finishes loading
+        applyViewportFix(view);
+
         //inject printing support via JavaScriptInterface
         view.evaluateJavascript(JavaScriptInterface.injectPrintSupport(), null);
 
@@ -121,6 +124,64 @@ public class NinjaWebViewClient extends WebViewClient {
     }
 
     @Override
+    public void onPageCommitVisible(WebView view, String url) {
+        super.onPageCommitVisible(view, url);
+        applyViewportFix(view);
+    }
+
+    private void applyViewportFix(WebView view) {
+        if (view == null) return;
+        String currentUrl = view.getUrl();
+        if (currentUrl != null && (currentUrl.startsWith("file:///android_asset/") || currentUrl.startsWith("about:"))) {
+            return;
+        }
+        if (ninjaWebView.isDesktopMode()) {
+            view.evaluateJavascript(
+                    "(function() {" +
+                    "  try {" +
+                    "    var head = document.head || document.getElementsByTagName('head')[0];" +
+                    "    if (!head) return;" +
+                    "    var vp = document.querySelector('meta[name=\"viewport\"]');" +
+                    "    if (!vp) {" +
+                    "      vp = document.createElement('meta');" +
+                    "      vp.name = 'viewport';" +
+                    "      head.appendChild(vp);" +
+                    "    }" +
+                    "    vp.setAttribute('content', 'width=1280, initial-scale=0.3, minimum-scale=0.2, maximum-scale=5.0, user-scalable=yes');" +
+                    "  } catch (e) {}" +
+                    "})();", null);
+        } else {
+            view.evaluateJavascript(
+                    "(function() {" +
+                    "  try {" +
+                    "    var head = document.head || document.getElementsByTagName('head')[0];" +
+                    "    if (!head) return;" +
+                    "    var vp = document.querySelector('meta[name=\"viewport\"]');" +
+                    "    if (!vp) {" +
+                    "      vp = document.createElement('meta');" +
+                    "      vp.name = 'viewport';" +
+                    "      vp.setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes');" +
+                    "      head.appendChild(vp);" +
+                    "    }" +
+                    "    if (!document.getElementById('skybrowser-render-fix')) {" +
+                    "      var st = document.createElement('style');" +
+                    "      st.id = 'skybrowser-render-fix';" +
+                    "      st.textContent = 'html, body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }';" +
+                    "      head.appendChild(st);" +
+                    "    }" +
+                    "    var vw = window.innerWidth || document.documentElement.clientWidth || 0;" +
+                    "    if (vw > 0 && document.documentElement.scrollWidth > vw + 4) {" +
+                    "      var docEl = document.documentElement;" +
+                    "      var bodyEl = document.body;" +
+                    "      if (getComputedStyle(docEl).overflowX === 'visible') docEl.style.overflowX = 'clip';" +
+                    "      if (bodyEl && getComputedStyle(bodyEl).overflowX === 'visible') bodyEl.style.overflowX = 'clip';" +
+                    "    }" +
+                    "  } catch (e) {}" +
+                    "})();", null);
+        }
+    }
+
+    @Override
     public void onPageStarted(WebView view, String url, Bitmap favicon) {
         ninjaWebView.setStopped(false);
         ninjaWebView.resetFavicon();
@@ -136,6 +197,18 @@ public class NinjaWebViewClient extends WebViewClient {
             String bannerBlockScript = BannerBlock.getBannerBlockScriptPageStarted();
             if (bannerBlockScript != null) view.evaluateJavascript(bannerBlockScript,null);
         }
+
+        view.evaluateJavascript(
+                "(function() {" +
+                "  try {" +
+                "    if (navigator.globalPrivacyControl === undefined) {" +
+                "      Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, writable: false, configurable: true });" +
+                "    }" +
+                "    if (navigator.doNotTrack === null || navigator.doNotTrack === undefined) {" +
+                "      Object.defineProperty(navigator, 'doNotTrack', { value: '1', writable: false, configurable: true });" +
+                "    }" +
+                "  } catch (e) {}" +
+                "})();", null);
 
         if (ninjaWebView.isFingerPrintProtection()) {
             // Block WebRTC local IP leak safely without returning null on promises
@@ -187,25 +260,9 @@ public class NinjaWebViewClient extends WebViewClient {
 
     @Override
     public void onLoadResource(WebView view, String url) {
-        if (ninjaWebView.isFingerPrintProtection()) {
-            view.evaluateJavascript("var pingtest=document.querySelector(\"a[ping]\"); if(pingtest!==null){pingtest.removeAttribute('ping')};", null);
+        if (ninjaWebView.isFingerPrintProtection() && url != null && url.contains("ping")) {
+            view.evaluateJavascript("var pings=document.querySelectorAll('a[ping]'); for(var i=0;i<pings.length;i++){pings[i].removeAttribute('ping');}", null);
         }
-
-        if (ninjaWebView.isDesktopMode() && (view.getWidth() < 1300)) {
-            view.evaluateJavascript("var vp = document.querySelector('meta[name=\"viewport\"]'); if (vp) { vp.setAttribute('content', 'width=1200'); }", null);
-        }
-
-        view.evaluateJavascript(
-                "(function() {" +
-                "  try {" +
-                "    if (navigator.globalPrivacyControl === undefined) {" +
-                "      Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, writable: false, configurable: true });" +
-                "    }" +
-                "    if (navigator.doNotTrack === null || navigator.doNotTrack === undefined) {" +
-                "      Object.defineProperty(navigator, 'doNotTrack', { value: '1', writable: false, configurable: true });" +
-                "    }" +
-                "  } catch (e) {}" +
-                "})();", null);
     }
 
     @Override

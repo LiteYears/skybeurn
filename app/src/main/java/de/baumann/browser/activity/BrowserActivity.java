@@ -220,7 +220,9 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
                 mLastContentHeight = currentContentHeight;
             } else if (currentContentHeight > mLastContentHeight + 100) {
                 mLastContentHeight = currentContentHeight;
-                omniBox_text.clearFocus();
+                if (omniBox_text != null) {
+                    omniBox_text.clearFocus();
+                }
             }
         }
     };
@@ -270,6 +272,13 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         Utils.setStatusBarAppearance(this);
         initTabDialog();
+        if (ninjaWebView != null) {
+            ninjaWebView.requestLayout();
+        }
+        View cursorView = findViewById(R.id.sky_agent_cursor);
+        if (cursorView != null) {
+            cursorView.requestLayout();
+        }
     }
 
     @Override
@@ -299,13 +308,6 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         contentFrame = findViewById(R.id.main_content);
         contentFrame.getViewTreeObserver().addOnGlobalLayoutListener(keyboardLayoutListener);
-
-        // Calculate ActionBar height
-        TypedValue tv = new TypedValue();
-        if (getTheme().resolveAttribute(android.R.attr.actionBarSize, tv, true) && !sp.getBoolean("hideToolbar", true)) {
-            int actionBarHeight = TypedValue.complexToDimensionPixelSize(tv.data,getResources().getDisplayMetrics());
-            contentFrame.setPadding(0,0,0,actionBarHeight);
-        }
 
         new AdBlock(context);
         new BannerBlock(context);
@@ -464,8 +466,8 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             skyAgentRunner.detachBrowserBridge(this);
         }
         unregisterReceiver(downloadReceiver);
-        if (ninjaWebView != null) {
-            ninjaWebView.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
+        if (contentFrame != null) {
+            contentFrame.getViewTreeObserver().removeOnGlobalLayoutListener(keyboardLayoutListener);
         }
         super.onDestroy();
     }
@@ -516,8 +518,17 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         currentAlbumController.activate();
 
         contentFrame.removeAllViews();
-        contentFrame.addView(av);
+        contentFrame.addView(
+                av,
+                new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                )
+        );
 
+        if (omniBox_text != null) {
+            omniBox_text.clearFocus();
+        }
         updateOmniBox();
 
         if (searchPanel.getVisibility() == View.VISIBLE) {
@@ -917,6 +928,19 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         bottom_navigation.setSelectedItemId(R.id.bookmarks);
 
+        bottomSheetDialog_OverView.setOnShowListener(dialogInterface -> {
+            View container = bottomSheetDialog_OverView.findViewById(com.google.android.material.R.id.design_bottom_sheet);
+            if (container != null) {
+                container.setBackground(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            }
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(bottom_navigation, (v, insets) -> {
+                int navBottom = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars()).bottom;
+                v.setPadding(0, 0, 0, navBottom);
+                return insets;
+            });
+            androidx.core.view.ViewCompat.requestApplyInsets(bottom_navigation);
+        });
+
         BottomSheetBehavior<View> mBehavior = BottomSheetBehavior.from((View) dialogView.getParent());
         mBehavior.setState(BottomSheetBehavior.STATE_EXPANDED);
         mBehavior.addBottomSheetCallback(new BottomSheetBehavior.BottomSheetCallback() {
@@ -972,7 +996,7 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         ImageView icon = (ImageView) dialogView.findViewById(R.id.menu_icon);
         if (ninjaWebView.getFavicon()!=null) icon.setImageBitmap(ninjaWebView.getFavicon());
-        else icon.setImageResource(R.drawable.icon_image_broken);
+        else icon.setImageResource(R.drawable.ic_globe);
 
         AlertDialog dialog = builder.create();
         dialog.show();
@@ -981,13 +1005,15 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
         //ZoomControl
         ImageView zoomIn = dialogView.findViewById(R.id.menu_zoom_in);
         zoomIn.setOnClickListener(v -> {
-            ninjaWebView.getSettings().setTextZoom((int) (ninjaWebView.getSettings().getTextZoom()*1.1f));
-            sp.edit().putString("sp_fontSize", String.valueOf(ninjaWebView.getSettings().getTextZoom())).apply();
+            int nextZoom = Math.min(200, Math.max(50, Math.round(ninjaWebView.getSettings().getTextZoom() * 1.1f)));
+            ninjaWebView.getSettings().setTextZoom(nextZoom);
+            sp.edit().putString("sp_fontSize", String.valueOf(nextZoom)).apply();
         });
         ImageView zoomOut = dialogView.findViewById(R.id.menu_zoom_out);
         zoomOut.setOnClickListener(v -> {
-            ninjaWebView.getSettings().setTextZoom((int) (ninjaWebView.getSettings().getTextZoom()/1.1f));
-            sp.edit().putString("sp_fontSize", String.valueOf(ninjaWebView.getSettings().getTextZoom())).apply();
+            int nextZoom = Math.min(200, Math.max(50, Math.round(ninjaWebView.getSettings().getTextZoom() / 1.1f)));
+            ninjaWebView.getSettings().setTextZoom(nextZoom);
+            sp.edit().putString("sp_fontSize", String.valueOf(nextZoom)).apply();
         });
 
         //TabControl
@@ -1353,9 +1379,10 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
     @OptIn(markerClass=com.google.android.material.badge.ExperimentalBadgeUtils.class)
     private void updateOmniBox() {
 
-        badgeDrawable.setNumber(BrowserContainer.size());
-        BadgeUtils.attachBadgeDrawable(badgeDrawable, omniBox_tab);
-        omniBox_text.clearFocus();
+        if (badgeDrawable != null) {
+            badgeDrawable.setNumber(BrowserContainer.size());
+        }
+        boolean typingInOmniBox = omniBox_text != null && omniBox_text.hasFocus();
 
         ninjaWebView = (NinjaWebView) currentAlbumController;
         if (ninjaWebView == null) return;
@@ -1381,17 +1408,21 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             }
 
             if (url.equals(BrowserUnit.URL_HOME) || url.equals(URL_ABOUT_BLANK)) {
-                omniBox_text.setText("");
-                omniBox_text.setHint(R.string.main_omnibox_input_hint);
+                if (!typingInOmniBox) {
+                    omniBox_text.setText("");
+                    omniBox_text.setHint(R.string.main_omnibox_input_hint);
+                }
                 if (securityIcon != null) {
                     securityIcon.setImageResource(R.drawable.ic_globe);
                     securityIcon.setOnClickListener(null);
                 }
             } else {
-                if (ninjaWebView.getTitle() == null || ninjaWebView.getTitle().isEmpty()) {
-                    omniBox_text.setText(url);
-                } else {
-                    omniBox_text.setText(ninjaWebView.getTitle());
+                if (!typingInOmniBox) {
+                    if (ninjaWebView.getTitle() == null || ninjaWebView.getTitle().isEmpty()) {
+                        omniBox_text.setText(url);
+                    } else {
+                        omniBox_text.setText(ninjaWebView.getTitle());
+                    }
                 }
                 if (url.startsWith(BrowserUnit.URL_SCHEME_HTTPS)
                         || url.startsWith(BrowserUnit.URL_SCHEME_VIEW_SOURCE)
@@ -1802,14 +1833,16 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
 
         ImageButton overflow_share = dialogView.findViewById(R.id.overflow_share);
         overflow_share.setOnClickListener(v -> {
-            shareLink(title, url);
+            if (url != null) {
+                shareLink(title != null ? title : "", url);
+            }
             dialog_overflow.cancel();
         });
 
         ImageButton overflow_view_source = dialogView.findViewById(R.id.overflow_view_source);
         overflow_view_source.setOnClickListener(v -> {
-            if (!url.startsWith(BrowserUnit.URL_SCHEME_VIEW_SOURCE)) {
-                addAlbum(BrowserUnit.URL_SCHEME_VIEW_SOURCE+title,BrowserUnit.URL_SCHEME_VIEW_SOURCE+url,true, null);
+            if (url != null && !url.startsWith(BrowserUnit.URL_SCHEME_VIEW_SOURCE)) {
+                addAlbum(BrowserUnit.URL_SCHEME_VIEW_SOURCE + (title != null ? title : ""), BrowserUnit.URL_SCHEME_VIEW_SOURCE + url, true, null);
             }
             dialog_overflow.cancel();
         });
@@ -2171,7 +2204,7 @@ public class BrowserActivity extends AppCompatActivity implements BrowserControl
             skyAgentRunner.attachBrowserBridge(this);
             View cursorView = findViewById(R.id.sky_agent_cursor);
             if (cursorView instanceof AgentCursorView) {
-                skyCursorBridge = new AgentCursorBridge((AgentCursorView) cursorView);
+                skyCursorBridge = new AgentCursorBridge((AgentCursorView) cursorView, this::activeWebView);
                 skyAgentRunner.attachCursorController(skyCursorBridge);
             }
             View livePill = findViewById(R.id.sky_agent_live_pill);

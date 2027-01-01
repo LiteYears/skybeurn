@@ -26,7 +26,7 @@
             android:layout_height="24dp"
             android:layout_marginEnd="12dp"
             android:contentDescription="@null"
-            android:src="@drawable/icon_image_broken"
+            android:src="@drawable/ic_globe"
             android:scaleType="fitCenter" />
 
         <com.google.android.material.textview.MaterialTextView
@@ -94,6 +94,7 @@
             android:layout_height="48dp"
             android:layout_weight="1"
             android:src="@drawable/icon_view_source"
+            app:tint="?android:attr/textColorPrimary"
             android:contentDescription="View Source"
             android:background="?attr/actionBarItemBackground" />
 
@@ -103,6 +104,7 @@
             android:layout_height="48dp"
             android:layout_weight="1"
             android:src="@drawable/icon_menu_share"
+            app:tint="?android:attr/textColorPrimary"
             android:contentDescription="Share"
             android:background="?attr/actionBarItemBackground" />
 
@@ -112,6 +114,7 @@
             android:layout_height="48dp"
             android:layout_weight="1"
             android:src="@drawable/icon_print"
+            app:tint="?android:attr/textColorPrimary"
             android:contentDescription="Print"
             android:background="?attr/actionBarItemBackground" />
 
@@ -121,6 +124,7 @@
             android:layout_height="48dp"
             android:layout_weight="1"
             android:src="@drawable/icon_info"
+            app:tint="?android:attr/textColorPrimary"
             android:contentDescription="Info"
             android:background="?attr/actionBarItemBackground" />
 
@@ -130,6 +134,7 @@
             android:layout_height="48dp"
             android:layout_weight="1"
             android:src="@drawable/icon_settings"
+            app:tint="?android:attr/textColorPrimary"
             android:contentDescription="Settings"
             android:background="?attr/actionBarItemBackground" />
 

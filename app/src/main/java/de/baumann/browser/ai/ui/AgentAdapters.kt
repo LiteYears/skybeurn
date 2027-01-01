@@ -1,5 +1,6 @@
 package de.baumann.browser.ai.ui
 
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -19,8 +20,15 @@ class ChatMessageAdapter : RecyclerView.Adapter<ChatMessageAdapter.VH>() {
     private var items: List<ChatMessage> = emptyList()
 
     fun submit(next: List<ChatMessage>) {
+        val oldItems = items
+        if (next == oldItems) return
+        val oldSize = oldItems.size
         items = next
-        notifyDataSetChanged()
+        if (oldSize > 0 && next.size == oldSize + 1 && next.subList(0, oldSize) == oldItems) {
+            notifyItemInserted(oldSize)
+        } else {
+            notifyDataSetChanged()
+        }
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -32,6 +40,7 @@ class ChatMessageAdapter : RecyclerView.Adapter<ChatMessageAdapter.VH>() {
         val msg = items[position]
         val ctx = holder.itemView.context
         holder.body.text = msg.text
+        holder.body.maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.80f).toInt()
 
         when (msg.role) {
             MessageRole.USER -> {
@@ -69,6 +78,7 @@ class AgentStepAdapter : RecyclerView.Adapter<AgentStepAdapter.VH>() {
     private var items: List<AgentStep> = emptyList()
 
     fun submit(next: List<AgentStep>) {
+        if (next == items) return
         items = next
         notifyDataSetChanged()
     }
@@ -81,9 +91,14 @@ class AgentStepAdapter : RecyclerView.Adapter<AgentStepAdapter.VH>() {
     override fun onBindViewHolder(holder: VH, position: Int) {
         val step = items[position]
         val ctx = holder.itemView.context
+        val radius = 6f * ctx.resources.displayMetrics.density
 
         holder.index.text = "#${step.index}"
         holder.surface.text = step.surface.name
+        holder.surface.background = GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(ContextCompat.getColor(ctx, R.color.skyAccentSoft))
+        }
         holder.action.text = step.actionName
         holder.duration.text = "${step.durationMs}ms"
         holder.result.text = step.resultSummary
@@ -123,7 +138,10 @@ class AgentStepAdapter : RecyclerView.Adapter<AgentStepAdapter.VH>() {
             )
         }
         holder.verify.text = badgeText
-        holder.verify.setBackgroundColor(ContextCompat.getColor(ctx, bgColor))
+        holder.verify.background = GradientDrawable().apply {
+            cornerRadius = radius
+            setColor(ContextCompat.getColor(ctx, bgColor))
+        }
         holder.verify.setTextColor(ContextCompat.getColor(ctx, fgColor))
     }
 

@@ -61,7 +61,7 @@ class AlbumItem {
         albumClose.setImageResource(R.drawable.icon_close_enabled);
         albumView.setOnClickListener(v -> browserController.hideTabView());
         if (ninjaWebView.getFavicon()!=null) albumFavicon.setImageBitmap(ninjaWebView.getFavicon());
-        else albumFavicon.setImageResource(R.drawable.icon_image_broken);
+        else albumFavicon.setImageResource(R.drawable.ic_globe);
     }
 
     void deactivate(NinjaWebView ninjaWebView) {
@@ -72,6 +72,6 @@ class AlbumItem {
             browserController.hideTabView();
         });
         if (ninjaWebView.getFavicon()!=null) albumFavicon.setImageBitmap(ninjaWebView.getFavicon());
-        else albumFavicon.setImageResource(R.drawable.icon_image_broken);
+        else albumFavicon.setImageResource(R.drawable.ic_globe);
     }
 }

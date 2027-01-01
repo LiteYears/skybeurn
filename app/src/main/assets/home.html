@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
     <title>SkyBrowser</title>
     <style>
         :root {
@@ -28,6 +28,11 @@
             -webkit-tap-highlight-color: transparent;
         }
 
+        html, body {
+            width: 100%;
+            overflow-x: clip;
+        }
+
         body {
             background-color: var(--bg-void);
             background-image:
@@ -37,6 +42,7 @@
             color: var(--text-primary);
             font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
             min-height: 100vh;
+            min-height: 100dvh;
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -194,7 +200,7 @@
         /* Quick Launch Grid */
         .grid {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
+            grid-template-columns: repeat(4, minmax(0, 1fr));
             gap: 10px;
             margin-bottom: 24px;
         }
@@ -205,6 +211,7 @@
             align-items: center;
             justify-content: center;
             gap: 9px;
+            min-width: 0;
             text-decoration: none;
             background: var(--bg-surface);
             border: 1px solid var(--border);
@@ -212,6 +219,12 @@
             padding: 15px 6px 13px;
             color: var(--text-primary);
             transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+        }
+
+        @media (max-width: 350px) {
+            .grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
         }
 
         .dial-card:active {

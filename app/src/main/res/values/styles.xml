@@ -34,6 +34,7 @@
         <item name="bottomSheetStyle">@style/SkyBottomSheetModal</item>
         <item name="android:navigationBarColor">@color/skySurface</item>
         <item name="android:windowIsFloating">false</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
     </style>
 
     <style name="SkyBottomSheetModal" parent="Widget.Material3.BottomSheet.Modal">

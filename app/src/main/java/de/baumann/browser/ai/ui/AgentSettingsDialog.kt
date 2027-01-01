@@ -46,6 +46,7 @@ object AgentSettingsDialog {
         val clearHistoryBtn: MaterialButton = view.findViewById(R.id.settings_btn_clear_history)
 
         val presets = ProviderPreset.entries
+        spinner.setPopupBackgroundResource(R.drawable.bg_card_modern)
         spinner.adapter = ArrayAdapter(
             context,
             android.R.layout.simple_spinner_dropdown_item,
@@ -124,7 +125,7 @@ object AgentSettingsDialog {
             Toast.makeText(context, "Agent history cleared", Toast.LENGTH_SHORT).show()
         }
 
-        MaterialAlertDialogBuilder(context)
+        val dialog = MaterialAlertDialogBuilder(context)
             .setTitle("SkyBrowser AI Settings")
             .setView(view)
             .setNegativeButton("Cancel", null)
@@ -132,6 +133,9 @@ object AgentSettingsDialog {
                 runner.saveConfig(collectConfig())
                 Toast.makeText(context, "AI settings saved", Toast.LENGTH_SHORT).show()
             }
-            .show()
+            .create()
+        @Suppress("DEPRECATION")
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
     }
 }

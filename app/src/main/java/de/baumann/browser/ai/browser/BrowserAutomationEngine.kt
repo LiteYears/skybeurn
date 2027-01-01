@@ -214,8 +214,12 @@ class BrowserAutomationEngine(
             val px = cx * webView.width.toFloat()
             val py = cy * webView.height.toFloat()
             val downTime = SystemClock.uptimeMillis()
-            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
-            val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, px, py, 0)
+            val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0).apply {
+                source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            }
+            val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, px, py, 0).apply {
+                source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            }
             webView.dispatchTouchEvent(down)
             webView.dispatchTouchEvent(up)
             down.recycle()
@@ -606,17 +610,29 @@ class BrowserAutomationEngine(
         val right = obj.optDouble("right", left + 40.0).toFloat()
         val bottom = obj.optDouble("bottom", top + 40.0).toFloat()
 
-        val normX = (((left + right) / 2f) / vw).coerceIn(0.03f, 0.97f)
-        val normY = (((top + bottom) / 2f) / vh).coerceIn(0.03f, 0.97f)
+        // Aim at the visible intersection so partially scrolled elements keep the visual reticle centered on screen.
+        val visLeft = left.coerceIn(0f, vw)
+        val visTop = top.coerceIn(0f, vh)
+        val visRight = right.coerceIn(0f, vw)
+        val visBottom = bottom.coerceIn(0f, vh)
+        val useVisible = (visRight - visLeft) >= 2f && (visBottom - visTop) >= 2f
+
+        val targetLeft = if (useVisible) visLeft else left
+        val targetTop = if (useVisible) visTop else top
+        val targetRight = if (useVisible) visRight else right
+        val targetBottom = if (useVisible) visBottom else bottom
+
+        val normX = (((targetLeft + targetRight) / 2f) / vw).coerceIn(0.005f, 0.995f)
+        val normY = (((targetTop + targetBottom) / 2f) / vh).coerceIn(0.005f, 0.995f)
 
         val viewW = webView.width.toFloat()
         val viewH = webView.height.toFloat()
         val bounds = if (viewW > 0f && viewH > 0f) {
             RectF(
-                (left / vw) * viewW,
-                (top / vh) * viewH,
-                (right / vw) * viewW,
-                (bottom / vh) * viewH
+                (targetLeft / vw) * viewW,
+                (targetTop / vh) * viewH,
+                (targetRight / vw) * viewW,
+                (targetBottom / vh) * viewH
             )
         } else null
         return Triple(normX, normY, bounds)

@@ -3,10 +3,17 @@ package de.baumann.browser.ai.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -14,6 +21,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -46,16 +56,26 @@ class AgentBottomSheetDialog(
     fun show() {
         if (dialog?.isShowing == true) return
 
-        val sheet = BottomSheetDialog(context)
+        val sheet = BottomSheetDialog(context, R.style.SkyBottomSheetTheme)
         val view = LayoutInflater.from(context).inflate(R.layout.dialog_sky_agent, null)
         sheet.setContentView(view)
+
+        @Suppress("DEPRECATION")
+        sheet.window?.setSoftInputMode(
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+        )
 
         val behavior = sheet.behavior
         behavior.state = BottomSheetBehavior.STATE_EXPANDED
         behavior.skipCollapsed = true
-        val maxHeight = (context.resources.displayMetrics.heightPixels * 0.88f).toInt()
-        view.layoutParams = view.layoutParams?.apply { height = maxHeight }
-            ?: android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
+
+        val dp = context.resources.displayMetrics.density
+        val initialHeight = (context.resources.displayMetrics.heightPixels * 0.88f).toInt()
+        view.layoutParams = view.layoutParams?.apply {
+            width = ViewGroup.LayoutParams.MATCH_PARENT
+            height = initialHeight
+        } ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, initialHeight)
 
         // Header views
         val statusText: TextView = view.findViewById(R.id.agent_status_text)
@@ -99,11 +119,24 @@ class AgentBottomSheetDialog(
         // Chat panel
         val messagesRv: RecyclerView = view.findViewById(R.id.agent_messages_rv)
         val msgAdapter = ChatMessageAdapter()
-        messagesRv.layoutManager = LinearLayoutManager(context).apply { stackFromEnd = true }
+        val msgLayoutManager = LinearLayoutManager(context).apply { stackFromEnd = true }
+        messagesRv.layoutManager = msgLayoutManager
         messagesRv.adapter = msgAdapter
         val streamPreview: TextView = view.findViewById(R.id.agent_stream_preview)
+        val quickChipsScroll: HorizontalScrollView = view.findViewById(R.id.agent_quick_chips_scroll)
         val promptInput: EditText = view.findViewById(R.id.agent_prompt_input)
         val sendBtn: ImageButton = view.findViewById(R.id.agent_btn_send)
+
+        // Preserve soft line wrapping while still displaying the keyboard Send action button.
+        promptInput.imeOptions = EditorInfo.IME_ACTION_SEND
+        promptInput.setRawInputType(
+            InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+        )
+        promptInput.isSingleLine = false
+        promptInput.maxLines = 4
+        promptInput.setHorizontallyScrolling(false)
 
         // Quick chips
         val chipInspect: Chip = view.findViewById(R.id.chip_quick_inspect)
@@ -124,14 +157,73 @@ class AgentBottomSheetDialog(
         val copyLogsBtn: MaterialButton = view.findViewById(R.id.agent_btn_copy_logs)
         val clearLogsBtn: MaterialButton = view.findViewById(R.id.agent_btn_clear_logs)
 
+        var lastMessageCount = -1
+        var lastLogCount = -1
+        var lastImeVisible = false
+
+        fun scrollMessagesToBottom() {
+            val count = msgAdapter.itemCount
+            if (count > 0) {
+                messagesRv.post {
+                    messagesRv.scrollToPosition(count - 1)
+                }
+            }
+        }
+
+        fun applySheetInsets(containerHeight: Int, topInset: Int, navBottom: Int, imeBottom: Int) {
+            val effectiveContainerH = if (containerHeight > 0) {
+                containerHeight
+            } else {
+                context.resources.displayMetrics.heightPixels
+            }
+            val bottomInset = maxOf(imeBottom, navBottom)
+            val imeVisible = imeBottom > 0 || (effectiveContainerH < context.resources.displayMetrics.heightPixels * 0.78f)
+            val minSheetH = (220f * dp).toInt()
+            val topMargin = if (imeVisible) (8f * dp).toInt() else (24f * dp).toInt()
+            val availableForContent = (effectiveContainerH - topInset - bottomInset - topMargin)
+                .coerceAtLeast(minSheetH)
+            val normalCap = (context.resources.displayMetrics.heightPixels * 0.88f).toInt()
+            val targetContentH = if (imeVisible) availableForContent else minOf(normalCap, availableForContent)
+            val targetTotalH = targetContentH + bottomInset
+
+            val lp = view.layoutParams
+            if (lp != null && lp.height != targetTotalH) {
+                lp.height = targetTotalH
+                view.layoutParams = lp
+            }
+            if (view.paddingBottom != bottomInset) {
+                view.setPadding(0, 0, 0, bottomInset)
+            }
+            behavior.peekHeight = targetTotalH
+            behavior.state = BottomSheetBehavior.STATE_EXPANDED
+
+            // Give chat messages maximum vertical room while typing.
+            val nextChipsVisibility = if (imeVisible) View.GONE else View.VISIBLE
+            if (quickChipsScroll.visibility != nextChipsVisibility) {
+                quickChipsScroll.visibility = nextChipsVisibility
+            }
+
+            if (imeVisible && !lastImeVisible) {
+                scrollMessagesToBottom()
+            }
+            lastImeVisible = imeVisible
+        }
+
+        fun hideKeyboard() {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(promptInput.windowToken, 0)
+        }
+
         fun dispatchPrompt(raw: String, autoPeekAllowed: Boolean = true) {
-            if (raw.isBlank()) return
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return
             val cfg = runner.uiState.value.config
             if (cfg.enableBackgroundService) {
                 onRequestNotificationPermission()
             }
             promptInput.setText("")
-            runner.startGoal(raw)
+            hideKeyboard()
+            runner.startGoal(trimmed)
             if (autoPeekAllowed && cfg.autoPeekBrowser && cfg.isConfigured) {
                 view.postDelayed({
                     if (dialog?.isShowing == true && runner.uiState.value.status.isActive) {
@@ -142,8 +234,14 @@ class AgentBottomSheetDialog(
         }
 
         // Actions
-        settingsBtn.setOnClickListener { AgentSettingsDialog.show(context, runner) }
-        closeBtn.setOnClickListener { sheet.dismiss() }
+        settingsBtn.setOnClickListener {
+            hideKeyboard()
+            AgentSettingsDialog.show(context, runner)
+        }
+        closeBtn.setOnClickListener {
+            hideKeyboard()
+            sheet.dismiss()
+        }
         shizukuPill.setOnClickListener {
             runner.requestShizukuPermission()
             Toast.makeText(context, "Checking Shizuku Binder status…", Toast.LENGTH_SHORT).show()
@@ -162,14 +260,21 @@ class AgentBottomSheetDialog(
         }
         sendBtn.setOnClickListener { dispatchPrompt(promptInput.text?.toString().orEmpty()) }
         promptInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
+            if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
                 dispatchPrompt(promptInput.text?.toString().orEmpty())
                 true
             } else false
         }
+        promptInput.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) {
+                scrollMessagesToBottom()
+            }
+        }
 
         chipInspect.setOnClickListener { runner.inspectCurrentPage() }
-        chipSummarize.setOnClickListener { dispatchPrompt("Read this page and summarize its key points clearly.", autoPeekAllowed = false) }
+        chipSummarize.setOnClickListener {
+            dispatchPrompt("Read this page and summarize its key points clearly.", autoPeekAllowed = false)
+        }
         chipApps.setOnClickListener {
             runner.runDeviceCapabilityDirectly(de.baumann.browser.ai.DeviceCapability.LIST_LAUNCHABLE_APPS)
         }
@@ -242,10 +347,12 @@ class AgentBottomSheetDialog(
                 pauseResumeBtn.visibility = if (status == TaskStatus.FAILED) View.GONE else View.VISIBLE
                 retryBtn.visibility = if (status == TaskStatus.FAILED) View.VISIBLE else View.GONE
 
-                // Chat list
+                // Chat list — only auto-scroll when new messages arrive
                 msgAdapter.submit(state.messages)
-                if (state.messages.isNotEmpty()) {
-                    messagesRv.scrollToPosition(state.messages.size - 1)
+                if (state.messages.size != lastMessageCount) {
+                    val shouldScroll = lastMessageCount == -1 || state.messages.size > lastMessageCount
+                    lastMessageCount = state.messages.size
+                    if (shouldScroll) scrollMessagesToBottom()
                 }
 
                 // Streaming live thought
@@ -261,14 +368,59 @@ class AgentBottomSheetDialog(
                 stepsEmpty.visibility = if (steps.isEmpty()) View.VISIBLE else View.GONE
                 stepAdapter.submit(steps)
 
-                // Logs
-                logsText.text = state.logs.joinToString("\n") { "[${it.level}] ${it.tag}: ${it.message}" }
-                    .ifBlank { "No diagnostic events yet." }
-                logsScroll.post { logsScroll.fullScroll(View.FOCUS_DOWN) }
+                // Logs — update only when log count changed so text selection stays usable
+                if (state.logs.size != lastLogCount) {
+                    lastLogCount = state.logs.size
+                    logsText.text = state.logs.joinToString("\n") { "[${it.level}] ${it.tag}: ${it.message}" }
+                        .ifBlank { "No diagnostic events yet." }
+                    logsScroll.post { logsScroll.fullScroll(View.FOCUS_DOWN) }
+                }
             }
         }
 
+        // Attach inset listener in setOnShowListener so Material BottomSheetDialog cannot overwrite it.
+        sheet.setOnShowListener {
+            sheet.window?.let { win ->
+                WindowCompat.setDecorFitsSystemWindows(win, false)
+                win.setNavigationBarColor(ContextCompat.getColor(context, R.color.skySurface))
+            }
+            val bottomSheet = sheet.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            bottomSheet?.background = ColorDrawable(Color.TRANSPARENT)
+            bottomSheet?.setPadding(0, 0, 0, 0)
+
+            val container = sheet.findViewById<View>(com.google.android.material.R.id.container)
+            val coordinator = sheet.findViewById<View>(com.google.android.material.R.id.coordinator)
+            val insetTarget = coordinator ?: container ?: view
+
+            var lastTopInset = 0
+            var lastNavBottom = 0
+            var lastImeBottom = 0
+
+            ViewCompat.setOnApplyWindowInsetsListener(insetTarget) { _, insets ->
+                val sysTop = insets.getInsets(
+                    WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+                ).top
+                val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                lastTopInset = sysTop
+                lastNavBottom = navBottom
+                lastImeBottom = imeBottom
+                applySheetInsets(insetTarget.height, sysTop, navBottom, imeBottom)
+                WindowInsetsCompat.CONSUMED
+            }
+
+            // Fallback listener for older Android builds where adjustResize shrinks container height directly.
+            insetTarget.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if ((bottom - top) != (oldBottom - oldTop)) {
+                    applySheetInsets(bottom - top, lastTopInset, lastNavBottom, lastImeBottom)
+                }
+            }
+
+            ViewCompat.requestApplyInsets(insetTarget)
+        }
+
         sheet.setOnDismissListener {
+            hideKeyboard()
             uiScope?.cancel()
             uiScope = null
             dialog = null

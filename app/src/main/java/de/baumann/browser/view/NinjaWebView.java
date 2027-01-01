@@ -154,6 +154,9 @@ public class NinjaWebView extends WebView implements AlbumController {
         setWebViewClient(webViewClient);
         setWebChromeClient(webChromeClient);
         setDownloadListener(downloadListener);
+        setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
+        setInitialScale(0);
+        addJavascriptInterface(new JavaScriptInterface(context, this), "NinjaWebViewJS");
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -173,12 +176,17 @@ public class NinjaWebView extends WebView implements AlbumController {
         // Smooth hardware-accelerated rendering for modern SPAs, canvas, and AI cursor overlays.
         setLayerType(View.LAYER_TYPE_HARDWARE, null);
         setOverScrollMode(View.OVER_SCROLL_NEVER);
+        setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);
         webSettings.setOffscreenPreRaster(true);
-        webSettings.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING);
+        // Use NORMAL layout algorithm so modern responsive CSS flex/grid layouts aren't distorted by heuristic text boosting.
+        webSettings.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.NORMAL);
         webSettings.setLoadsImagesAutomatically(true);
         webSettings.setSaveFormData(false);
+        webSettings.setDefaultFontSize(16);
+        webSettings.setDefaultFixedFontSize(13);
+        webSettings.setMinimumFontSize(1);
+        webSettings.setMinimumLogicalFontSize(1);
 
-        addJavascriptInterface(new JavaScriptInterface(context, this), "NinjaWebViewJS");
         String userAgent = getUserAgent(desktopMode);
         webSettings.setSafeBrowsingEnabled(true);
 
@@ -200,7 +208,8 @@ public class NinjaWebView extends WebView implements AlbumController {
         webSettings.setJavaScriptCanOpenWindowsAutomatically(javaScriptInherited);
         webViewClient.enableAdBlock(adBlockEnabled);
         try {
-            webSettings.setTextZoom(Integer.parseInt(Objects.requireNonNull(sp.getString("sp_fontSize", "100"))));
+            int tz = Integer.parseInt(Objects.requireNonNull(sp.getString("sp_fontSize", "100")));
+            webSettings.setTextZoom(Math.max(50, Math.min(200, tz)));
         } catch (NumberFormatException ignored) {
             webSettings.setTextZoom(100);
         }
@@ -333,7 +342,7 @@ public class NinjaWebView extends WebView implements AlbumController {
         requestHeaders.put("Sec-GPC", "1");
         if (desktopMode) {
             requestHeaders.put("Sec-CH-UA-Mobile", "?0");
-            requestHeaders.put("Sec-CH-UA-Platform", "\"Linux\"");
+            requestHeaders.put("Sec-CH-UA-Platform", "\"Windows\"");
         } else {
             requestHeaders.put("Sec-CH-UA-Mobile", "?1");
             requestHeaders.put("Sec-CH-UA-Platform", "\"Android\"");
@@ -482,10 +491,13 @@ public class NinjaWebView extends WebView implements AlbumController {
     public void toggleDesktopMode(boolean reload) {
         desktopMode = !desktopMode;
         String newUserAgent = getUserAgent(desktopMode);
-        getSettings().setUserAgentString(newUserAgent);
-        getSettings().setUseWideViewPort(true);
-        getSettings().setLoadWithOverviewMode(true);
-        getSettings().setSupportZoom(true);
+        WebSettings settings = getSettings();
+        settings.setUserAgentString(newUserAgent);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setLayoutAlgorithm(WebSettings.LayoutAlgorithm.NORMAL);
+        settings.setSupportZoom(true);
+        setInitialScale(0);
 
         if (reload) { reload(); }
     }

@@ -65,7 +65,7 @@
             android:name="de.baumann.browser.activity.BrowserActivity"
             android:launchMode="singleTask"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize"
-            android:windowSoftInputMode="stateHidden"
+            android:windowSoftInputMode="stateHidden|adjustResize"
             android:theme="@style/AppThemeDay"
             android:exported="true">
 
