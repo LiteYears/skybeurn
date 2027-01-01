@@ -65,41 +65,50 @@ class AiProviderClient(
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
+            val profile = resolveModelProfile(config.baseUrl, config.model)
             var includeScreenshot = screenshotDataUrl != null && config.enableVisionGrounding
-            var useRequiredToolChoice = forceToolChoice
+            var useRequiredToolChoice = forceToolChoice && profile.supportsRequiredToolChoiceWithThinking
+            var disableThinkingForTurn = forceToolChoice && !profile.supportsRequiredToolChoiceWithThinking && profile.supportsThinkingToggle
+            var omitToolChoice = false
+            val attemptedFingerprints = mutableSetOf<String>()
             var attempt = 0
             val maxRetries = 2
             var lastError: Throwable? = null
 
             while (attempt <= maxRetries) {
-                val messages = JSONArray().apply {
-                    put(JSONObject().put("role", "system").put("content", systemPrompt))
-                    if (includeScreenshot && screenshotDataUrl != null) {
-                        val parts = JSONArray()
-                            .put(JSONObject().put("type", "text").put("text", userText))
-                            .put(
-                                JSONObject()
-                                    .put("type", "image_url")
-                                    .put("image_url", JSONObject().put("url", screenshotDataUrl))
-                            )
-                        put(JSONObject().put("role", "user").put("content", parts))
-                    } else {
-                        put(JSONObject().put("role", "user").put("content", userText))
-                    }
+                val payload = buildRequestPayload(
+                    config = config,
+                    systemPrompt = systemPrompt,
+                    userText = userText,
+                    screenshotDataUrl = screenshotDataUrl,
+                    includeScreenshot = includeScreenshot,
+                    useRequiredToolChoice = useRequiredToolChoice,
+                    omitToolChoice = omitToolChoice,
+                    disableThinking = disableThinkingForTurn
+                )
+
+                val validationError = validateRequestPayload(payload, profile)
+                if (validationError != null) {
+                    throw ApiErrorException(
+                        code = 400,
+                        kind = ApiErrorKind.INVALID_REQUEST_400,
+                        rawMessage = "Preflight validation failed: $validationError"
+                    )
                 }
 
-                val payload = JSONObject()
-                    .put("model", config.model)
-                    .put("messages", messages)
-                    .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
-                    .put("tool_choice", if (useRequiredToolChoice) "required" else "auto")
-                    .put("temperature", 0.15)
-                    .put("max_tokens", 850)
-                    .put("stream", true)
+                val payloadJson = payload.toString()
+                val fingerprint = "${payload.optString("model")}|${payload.opt("tool_choice")}|${payload.optJSONObject("chat_template_kwargs")}|img=$includeScreenshot|len=${payloadJson.length}"
+                if (!attemptedFingerprints.add(fingerprint)) {
+                    throw lastError ?: ApiErrorException(
+                        code = 400,
+                        kind = ApiErrorKind.INVALID_REQUEST_400,
+                        rawMessage = "Refusing to retry identical request payload."
+                    )
+                }
 
                 val reqBuilder = Request.Builder()
                     .url(endpoint)
-                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .post(payloadJson.toRequestBody(jsonMediaType))
                     .header("Accept", "text/event-stream, application/json")
                 if (config.apiKey.isNotBlank()) {
                     reqBuilder.header("Authorization", "Bearer ${config.apiKey}")
@@ -110,9 +119,11 @@ class AiProviderClient(
                         val contentType = response.header("Content-Type").orEmpty().lowercase()
                         if (!response.isSuccessful) {
                             val errBody = response.body?.string()?.take(350).orEmpty()
-                            throw HttpApiException(
+                            val rawMsg = errBody.ifBlank { response.message }
+                            throw ApiErrorException(
                                 code = response.code,
-                                rawMessage = errBody.ifBlank { response.message }
+                                kind = classifyHttpError(response.code, rawMsg),
+                                rawMessage = rawMsg
                             )
                         }
                         val body = response.body ?: throw IllegalStateException("Empty API response body")
@@ -130,49 +141,226 @@ class AiProviderClient(
 
                 val err = callResult.exceptionOrNull()!!
                 lastError = err
-                val isTransientHttp = err is HttpApiException && err.code in setOf(429, 502, 503, 504)
-                val isTransientNetwork = err is java.io.IOException
-                val isSafetyOutage = err is HttpApiException &&
-                    err.code == 503 &&
-                    err.rawMessage.contains("content safety screening", ignoreCase = true)
 
-                // NVIDIA NIM's content safety screening outage hits image requests most heavily;
-                // drop the screenshot once and retry with DOM-only context.
-                if (isSafetyOutage && includeScreenshot) {
-                    includeScreenshot = false
-                    attempt++
-                    kotlinx.coroutines.delay(500L)
-                    continue
+                if (err is ApiErrorException) {
+                    when (err.kind) {
+                        ApiErrorKind.TOOL_CHOICE_THINKING_CONFLICT -> {
+                            // Never retry an identical HTTP 400; adapt once to a compatible config.
+                            val adapted = when {
+                                useRequiredToolChoice -> {
+                                    useRequiredToolChoice = false
+                                    if (profile.supportsThinkingToggle) disableThinkingForTurn = true
+                                    true
+                                }
+                                !disableThinkingForTurn && profile.supportsThinkingToggle -> {
+                                    disableThinkingForTurn = true
+                                    true
+                                }
+                                !omitToolChoice -> {
+                                    omitToolChoice = true
+                                    true
+                                }
+                                else -> false
+                            }
+                            if (adapted && attempt < maxRetries) {
+                                attempt++
+                                continue
+                            }
+                            throw err
+                        }
+                        ApiErrorKind.SAFETY_SCREENING_503 -> {
+                            if (includeScreenshot && attempt < maxRetries) {
+                                includeScreenshot = false
+                                attempt++
+                                kotlinx.coroutines.delay(500L)
+                                continue
+                            }
+                            if (attempt < maxRetries) {
+                                val backoffMs = if (attempt == 0) 650L else 1500L
+                                attempt++
+                                kotlinx.coroutines.delay(backoffMs)
+                                continue
+                            }
+                            throw err
+                        }
+                        ApiErrorKind.RATE_LIMIT_OR_SERVER -> {
+                            if (attempt < maxRetries) {
+                                val backoffMs = if (attempt == 0) 650L else 1500L
+                                attempt++
+                                kotlinx.coroutines.delay(backoffMs)
+                                continue
+                            }
+                            throw err
+                        }
+                        ApiErrorKind.INVALID_REQUEST_400,
+                        ApiErrorKind.AUTH_ERROR -> {
+                            // Deterministic client/request errors must never be retried blindly.
+                            throw err
+                        }
+                        else -> throw err
+                    }
                 }
 
-                if ((isTransientHttp || isTransientNetwork) && attempt < maxRetries) {
+                val isTransientNetwork = err is java.io.IOException
+                if (isTransientNetwork && attempt < maxRetries) {
                     val backoffMs = if (attempt == 0) 650L else 1500L
                     attempt++
                     kotlinx.coroutines.delay(backoffMs)
                     continue
                 }
 
-                throw if (err is HttpApiException) {
-                    IllegalStateException(formatHttpError(err.code, err.rawMessage))
-                } else {
-                    err
-                }
+                throw err
             }
 
             throw lastError ?: IllegalStateException("AI request failed after retries")
         }
     }
 
-    internal class HttpApiException(val code: Int, val rawMessage: String) :
-        IllegalStateException("API HTTP $code: $rawMessage")
+    enum class ApiErrorKind {
+        TOOL_CHOICE_THINKING_CONFLICT,
+        INVALID_REQUEST_400,
+        AUTH_ERROR,
+        SAFETY_SCREENING_503,
+        RATE_LIMIT_OR_SERVER,
+        NETWORK,
+        UNKNOWN;
 
-    internal fun formatHttpError(code: Int, rawMessage: String): String {
-        return if (code == 503 && rawMessage.contains("content safety screening", ignoreCase = true)) {
-            "Upstream API outage (HTTP 503): the provider's content safety screening service is temporarily unavailable. " +
-                "This is a known server-side issue on NVIDIA NIM endpoints (especially with screenshots or long contexts). " +
-                "Try disabling Visual Grounding, switching models, or using another OpenAI-compatible endpoint (OpenRouter, Groq, OpenAI, or Ollama) in Settings."
-        } else {
-            "API HTTP $code: $rawMessage"
+        val isNonRetryable: Boolean
+            get() = this == TOOL_CHOICE_THINKING_CONFLICT ||
+                this == INVALID_REQUEST_400 ||
+                this == AUTH_ERROR
+    }
+
+    data class ModelCompatibilityProfile(
+        val isNvidiaNim: Boolean,
+        val isDeepSeek: Boolean,
+        val isReasoningModel: Boolean,
+        val supportsRequiredToolChoiceWithThinking: Boolean,
+        val supportsThinkingToggle: Boolean
+    )
+
+    class ApiErrorException(
+        val code: Int,
+        val kind: ApiErrorKind,
+        val rawMessage: String
+    ) : IllegalStateException(formatHttpErrorStatic(code, rawMessage)) {
+        val isNonRetryable: Boolean get() = kind.isNonRetryable
+    }
+
+    internal fun resolveModelProfile(baseUrl: String, model: String): ModelCompatibilityProfile {
+        val urlLow = baseUrl.lowercase()
+        val modelLow = model.lowercase()
+        val isNim = urlLow.contains("nvidia.com") || urlLow.contains("nim")
+        val isDeepSeek = modelLow.contains("deepseek")
+        val isReasoning = isDeepSeek ||
+            modelLow.contains("qwq") ||
+            modelLow.contains("qwen3") ||
+            modelLow.contains("reasoning") ||
+            modelLow.matches(Regex(".*\\bo[134](?:-|$).*"))
+        // DeepSeek / reasoning models on NVIDIA NIM reject tool_choice="required" while thinking mode is active.
+        val supportsRequiredWithThinking = !isDeepSeek && !(isNim && isReasoning)
+        val supportsThinkingToggle = isNim && isDeepSeek
+        return ModelCompatibilityProfile(
+            isNvidiaNim = isNim,
+            isDeepSeek = isDeepSeek,
+            isReasoningModel = isReasoning,
+            supportsRequiredToolChoiceWithThinking = supportsRequiredWithThinking,
+            supportsThinkingToggle = supportsThinkingToggle
+        )
+    }
+
+    internal fun buildRequestPayload(
+        config: AgentConfig,
+        systemPrompt: String,
+        userText: String,
+        screenshotDataUrl: String? = null,
+        includeScreenshot: Boolean = false,
+        useRequiredToolChoice: Boolean = false,
+        omitToolChoice: Boolean = false,
+        disableThinking: Boolean = false
+    ): JSONObject {
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            if (includeScreenshot && screenshotDataUrl != null) {
+                val parts = JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", userText))
+                    .put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", screenshotDataUrl))
+                    )
+                put(JSONObject().put("role", "user").put("content", parts))
+            } else {
+                put(JSONObject().put("role", "user").put("content", userText))
+            }
+        }
+
+        val payload = JSONObject()
+            .put("model", config.model)
+            .put("messages", messages)
+            .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
+            .put("temperature", 0.15)
+            .put("max_tokens", 850)
+            .put("stream", true)
+
+        if (!omitToolChoice) {
+            payload.put("tool_choice", if (useRequiredToolChoice) "required" else "auto")
+        }
+        if (disableThinking) {
+            payload.put("chat_template_kwargs", JSONObject().put("thinking", false))
+        }
+        return payload
+    }
+
+    internal fun validateRequestPayload(
+        payload: JSONObject,
+        profile: ModelCompatibilityProfile
+    ): String? {
+        if (payload.optString("model").isBlank()) return "model must not be blank"
+        val messages = payload.optJSONArray("messages")
+        if (messages == null || messages.length() == 0) return "messages must not be empty"
+        val toolChoice = payload.optString("tool_choice", "")
+        val tools = payload.optJSONArray("tools")
+        if (toolChoice == "required" && (tools == null || tools.length() == 0)) {
+            return "tool_choice='required' requires a non-empty tools array"
+        }
+        val thinkingDisabled = payload.optJSONObject("chat_template_kwargs")
+            ?.let { it.has("thinking") && !it.optBoolean("thinking", true) } == true
+        if (toolChoice == "required" && !profile.supportsRequiredToolChoiceWithThinking && !thinkingDisabled) {
+            return "Thinking mode does not support tool_choice='required' for ${payload.optString("model")}"
+        }
+        return null
+    }
+
+    internal fun classifyHttpError(code: Int, rawMessage: String): ApiErrorKind {
+        val lower = rawMessage.lowercase()
+        return when {
+            code == 400 && (
+                (lower.contains("thinking") && lower.contains("tool_choice")) ||
+                    lower.contains("thinking mode does not support")
+                ) -> ApiErrorKind.TOOL_CHOICE_THINKING_CONFLICT
+            code == 400 -> ApiErrorKind.INVALID_REQUEST_400
+            code == 401 || code == 403 -> ApiErrorKind.AUTH_ERROR
+            code == 503 && lower.contains("content safety screening") -> ApiErrorKind.SAFETY_SCREENING_503
+            code in setOf(429, 502, 503, 504) -> ApiErrorKind.RATE_LIMIT_OR_SERVER
+            else -> ApiErrorKind.UNKNOWN
+        }
+    }
+
+    internal fun formatHttpError(code: Int, rawMessage: String): String =
+        formatHttpErrorStatic(code, rawMessage)
+
+    companion object {
+        internal fun formatHttpErrorStatic(code: Int, rawMessage: String): String {
+            return when {
+                code == 503 && rawMessage.contains("content safety screening", ignoreCase = true) ->
+                    "Upstream API outage (HTTP 503): the provider's content safety screening service is temporarily unavailable. " +
+                        "This is a known server-side issue on NVIDIA NIM endpoints (especially with screenshots or long contexts). " +
+                        "Try disabling Visual Grounding, switching models, or using another OpenAI-compatible endpoint (OpenRouter, Groq, OpenAI, or Ollama) in Settings."
+                code == 400 && rawMessage.contains("thinking", ignoreCase = true) && rawMessage.contains("tool_choice", ignoreCase = true) ->
+                    "API HTTP 400 (model compatibility): $rawMessage. Use compatible tool_choice ('auto' or omit) or disable thinking mode for forced tool turns."
+                else -> "API HTTP $code: $rawMessage"
+            }
         }
     }
 

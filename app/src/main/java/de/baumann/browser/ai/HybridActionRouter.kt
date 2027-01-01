@@ -337,6 +337,37 @@ object ActionArgumentValidator {
         return if ("://" !in trimmed) "https://$trimmed" else trimmed
     }
 
+    /**
+     * Safely unwraps search-engine redirect URLs (e.g. Google /goto?url=... or /url?q=...)
+     * when the destination parameter is a valid http/https URL.
+     */
+    fun resolveRedirectUrl(rawUrl: String): String {
+        val normalized = normalizeHttpUrl(rawUrl)
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return normalized
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        val isGoogleRedirect = (host == "google.com" || host.endsWith(".google.com")) &&
+            (path == "/url" || path == "/goto")
+        if (!isGoogleRedirect) return normalized
+        val rawQuery = uri.rawQuery.orEmpty()
+        if (rawQuery.isBlank()) return normalized
+        for (pair in rawQuery.split('&')) {
+            val idx = pair.indexOf('=')
+            if (idx <= 0) continue
+            val key = pair.substring(0, idx).lowercase()
+            if (key != "url" && key != "q") continue
+            val encodedVal = pair.substring(idx + 1)
+            val decoded = runCatching { java.net.URLDecoder.decode(encodedVal, "UTF-8") }.getOrNull()?.trim().orEmpty()
+            if (decoded.isBlank()) continue
+            val destUri = runCatching { URI(decoded) }.getOrNull() ?: continue
+            val scheme = destUri.scheme?.lowercase().orEmpty()
+            if (scheme in allowedWebSchemes && !destUri.host.isNullOrBlank()) {
+                return decoded
+            }
+        }
+        return normalized
+    }
+
     fun redactSensitiveArgs(args: Map<String, String>): Map<String, String> {
         val sensitiveKeys = setOf("password", "token", "secret", "api_key", "apikey", "otp", "card")
         return args.mapValues { (k, v) ->

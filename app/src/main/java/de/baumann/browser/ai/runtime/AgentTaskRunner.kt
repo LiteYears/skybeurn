@@ -419,6 +419,8 @@ class AgentTaskRunner(private val appContext: Context) {
             var task = initialTask
             var pendingForced: AgentAction.Device? = forcedAction
             var pendingAutoRecovery: AgentAction.Browser? = null
+            var lastAutoRecoverySig: String = ""
+            var consecutiveAutoRecoveryCount = 0
             var consecutivePlanErrorCount = 0
             var nudgeWarning: String? = null
             var nextForceToolChoice = false
@@ -470,16 +472,26 @@ class AgentTaskRunner(private val appContext: Context) {
                         pendingForced = null
                         stepThought = "Executing user-approved device action."
                         consecutivePlanErrorCount = 0
+                        consecutiveAutoRecoveryCount = 0
                         nextForceToolChoice = false
                         nudgeWarning = null
-                    } else if (pendingAutoRecovery != null) {
-                        plannedAction = pendingAutoRecovery
+                    } else if (pendingAutoRecovery != null && consecutiveAutoRecoveryCount < 1 && consecutivePlanErrorCount == 0) {
+                        val candidate = pendingAutoRecovery
+                        val candidateSig = RecoveryEngine.signatureOf(candidate).key
                         pendingAutoRecovery = null
+                        if (candidateSig == lastAutoRecoverySig || recoveryEngine.isDuplicateFailedAction(candidate, beforeSnap)) {
+                            log("WARN", "Recovery", "Circuit breaker suppressed duplicate auto-recovery: ${describeActionName(candidate)}")
+                            continue
+                        }
+                        lastAutoRecoverySig = candidateSig
+                        consecutiveAutoRecoveryCount++
+                        plannedAction = candidate
                         stepThought = "Executing deterministic recovery action (${describeActionName(plannedAction)})."
                         nextForceToolChoice = false
                         nudgeWarning = null
                         log("INFO", "Recovery", "[ACTION] Auto-recovery: ${describeActionName(plannedAction)}(${plannedAction.arguments})")
                     } else {
+                        pendingAutoRecovery = null
                         val screenshotUrl = if (config.enableVisionGrounding) {
                             visionEngine.captureAnnotatedScreenshot(
                                 webView = activeBridge.activeWebView(),
@@ -543,9 +555,19 @@ class AgentTaskRunner(private val appContext: Context) {
                         nextForceToolChoice = false
 
                         if (turnResult.isFailure) {
+                            // Strict planner/executor ownership: cancel any pending recovery action on planner failure.
+                            pendingAutoRecovery = null
+                            nextForceToolChoice = false
                             val err = turnResult.exceptionOrNull()
+                            val apiErr = err as? AiProviderClient.ApiErrorException
                             val reason = err?.message ?: "AI request failed"
-                            if (consecutivePlanErrorCount < retryBackoffsMs.size && !pausedFlag) {
+                            val isNonRetryable = apiErr?.isNonRetryable == true ||
+                                reason.contains("HTTP 400", ignoreCase = true) ||
+                                reason.contains("HTTP 401", ignoreCase = true) ||
+                                reason.contains("HTTP 403", ignoreCase = true)
+                            recoveryEngine.onApiError(apiErr?.code, reason)
+
+                            if (!isNonRetryable && consecutivePlanErrorCount < retryBackoffsMs.size && !pausedFlag) {
                                 val waitMs = retryBackoffsMs[consecutivePlanErrorCount]
                                 consecutivePlanErrorCount++
                                 val retryLabel = "Retrying ($consecutivePlanErrorCount/${retryBackoffsMs.size})…"
@@ -566,7 +588,12 @@ class AgentTaskRunner(private val appContext: Context) {
                             )
                             updateTask(failed)
                             addMessage(ChatMessage(role = MessageRole.SYSTEM, text = "Error: ${failed.lastError}"))
-                            log("ERROR", "AI", "Planning failed after retries: ${failed.lastError}")
+                            log(
+                                "ERROR",
+                                "AI",
+                                if (isNonRetryable) "Planning halted on non-retryable API error (browser state preserved): ${failed.lastError}"
+                                else "Planning failed after retries: ${failed.lastError}"
+                            )
                             if (config.showLiveCursor) {
                                 cursorController?.setStatusLabel("Error — retry?")
                             }
@@ -576,6 +603,7 @@ class AgentTaskRunner(private val appContext: Context) {
                         val turn = turnResult.getOrThrow()
 
                         consecutivePlanErrorCount = 0
+                        consecutiveAutoRecoveryCount = 0
                         _uiState.update { it.copy(transientStatus = null) }
                         stepThought = turn.thought
 
@@ -609,8 +637,13 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
                         if (turn.needsToolNudge || turn.action == null) {
+                            val isMalformedTool = turn.assistantMessage.startsWith("Unsupported tool requested:")
+                            if (isMalformedTool) {
+                                recoveryEngine.onMalformedToolCall(turn.assistantMessage)
+                                log("WARN", "StallGuard", "Malformed/unsupported tool call: ${turn.assistantMessage}")
+                            }
                             val stall = recoveryEngine.onNoToolResponse(turn.thought, beforeSnap, task.goal)
-                            if (stall.traceLine.isNotBlank()) log("WARN", "StallGuard", stall.traceLine)
+                            if (stall.traceLine.isNotBlank() && !isMalformedTool) log("WARN", "StallGuard", stall.traceLine)
                             if (stall.autoAction != null && !pausedFlag) {
                                 nudgeWarning = stall.guidance
                                 plannedAction = stall.autoAction
@@ -649,8 +682,10 @@ class AgentTaskRunner(private val appContext: Context) {
                         } else {
                             recoveryEngine.onToolInvoked()
                             nudgeWarning = null
-                            // Deduplicate identical failed actions on an unchanged browser state.
-                            if (recoveryEngine.isDuplicateFailedAction(turn.action, beforeSnap)) {
+                            // Deduplicate identical failed actions or blocked scroll targets on an unchanged browser state.
+                            if (recoveryEngine.isDuplicateFailedAction(turn.action, beforeSnap) ||
+                                recoveryEngine.isBlockedScrollTarget(turn.action, beforeSnap)
+                            ) {
                                 val primary = overlayController.primaryBlockingOverlay(beforeSnap)
                                 if (primary != null) {
                                     val plan = overlayController.planResolution(
@@ -670,7 +705,7 @@ class AgentTaskRunner(private val appContext: Context) {
                                         continue
                                     }
                                 } else {
-                                    nudgeWarning = "BLOCKED REPEAT: `${describeActionName(turn.action)}` already failed on this exact unchanged state. Choose a DIFFERENT strategy or tool."
+                                    nudgeWarning = "BLOCKED REPEAT: `${describeActionName(turn.action)}` already failed or is blocked on this exact unchanged state. Choose a DIFFERENT strategy (e.g., `extract_content` or navigate to another source)."
                                     nextForceToolChoice = true
                                     log("WARN", "Recovery", "Dedup blocked repeated failed action ${describeActionName(turn.action)}")
                                     delay(200L)

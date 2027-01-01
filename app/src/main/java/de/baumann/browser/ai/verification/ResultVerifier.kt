@@ -68,12 +68,24 @@ class ResultVerifier {
             BrowserOperation.NAVIGATE -> {
                 val targetUrl = result.data["targetUrl"] ?: action.arguments["url"].orEmpty()
                 val targetHost = hostOf(targetUrl)
-                val afterHost = hostOf(after.url.ifBlank { result.data["url"].orEmpty() })
+                val afterUrl = after.url.ifBlank { result.data["url"].orEmpty() }
+                val afterTitle = after.title.ifBlank { result.data["title"].orEmpty() }
+                val afterHost = hostOf(afterUrl)
                 val hostMatch = targetHost.isNotBlank() && (afterHost == targetHost || afterHost.endsWith(".$targetHost"))
                 val changed = after.url != before.url && after.url.isNotBlank()
+                val errorPage = result.data["errorPage"] == "true" || isErrorPage(afterTitle, afterUrl, after.visibleText)
                 when {
-                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is ${after.url}", 0.95f, stateChanged = changed)
-                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded ${after.url}", 0.72f, stateChanged = true)
+                    errorPage -> VerificationResult(
+                        passed = false,
+                        expected = "Loaded usable page at $targetUrl",
+                        actual = "Error page detected: '${afterTitle.ifBlank { afterUrl }}'",
+                        confidence = 0.95f,
+                        retryable = false,
+                        failureCause = de.baumann.browser.ai.model.FailureCause.NAVIGATION_CHANGED,
+                        stateChanged = changed
+                    )
+                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is $afterUrl", 0.95f, stateChanged = changed)
+                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded $afterUrl", 0.72f, stateChanged = true)
                     else -> VerificationResult(false, "Loaded $targetUrl", "URL remained ${after.url}", 0.8f, retryable = true, failureCause = de.baumann.browser.ai.model.FailureCause.LOADING_OR_TRANSITION)
                 }
             }
@@ -276,12 +288,30 @@ class ResultVerifier {
             }
             BrowserOperation.EXTRACT_CONTENT -> {
                 val chars = result.data["charCount"]?.toIntOrNull() ?: 0
-                val ok = chars > 0 || result.data["excerpt"].orEmpty().isNotBlank()
+                val requestedQuery = action.arguments["query"] ?: action.arguments["section"] ?: action.arguments["heading"]
+                val foundTarget = result.data["foundTarget"] != "false"
+                val scope = result.data["scope"].orEmpty()
+                val targetHeading = result.data["targetHeading"].orEmpty()
+                val startOff = result.data["startOffset"]?.toIntOrNull() ?: 0
+                val endOff = result.data["endOffset"]?.toIntOrNull() ?: chars
+                val truncated = result.data["truncated"] == "true"
+                val hasText = chars > 0 || result.data["excerpt"].orEmpty().isNotBlank()
+                val ok = hasText && (requestedQuery.isNullOrBlank() || foundTarget)
+                val detail = when {
+                    !requestedQuery.isNullOrBlank() && !foundTarget ->
+                        "HEADING_NOT_FOUND: requested section '$requestedQuery' missing"
+                    ok && targetHeading.isNotBlank() ->
+                        "Extracted $chars chars from '$targetHeading' ($startOff..$endOff)${if (truncated) " [truncated]" else ""}"
+                    ok ->
+                        "Extracted $chars chars from ${scope.ifBlank { "DOM" }} ($startOff..$endOff)${if (truncated) " [truncated]" else ""}"
+                    else ->
+                        "No matching content found in DOM"
+                }
                 VerificationResult(
                     passed = ok,
-                    expected = "Extract underlying DOM content",
-                    actual = if (ok) "Extracted $chars chars directly from DOM" else "No matching content found in DOM",
-                    confidence = if (ok) 0.92f else 0.7f,
+                    expected = if (!requestedQuery.isNullOrBlank()) "Extract section '$requestedQuery'" else "Extract underlying DOM content",
+                    actual = detail,
+                    confidence = if (ok) 0.92f else 0.85f,
                     retryable = false,
                     failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
                     targetVisible = ok
@@ -347,7 +377,23 @@ class ResultVerifier {
                 )
             }
             BrowserOperation.RELOAD -> VerificationResult(true, "Tab reloaded", after.url.ifBlank { "Reload complete" }, 0.85f, stateChanged = true)
-            BrowserOperation.NEW_TAB,
+            BrowserOperation.NEW_TAB -> {
+                val errPage = result.data["errorPage"] == "true" ||
+                    isErrorPage(after.title.ifBlank { result.data["title"].orEmpty() }, after.url.ifBlank { result.data["url"].orEmpty() }, after.visibleText)
+                if (errPage) {
+                    VerificationResult(
+                        passed = false,
+                        expected = "Open usable page in new tab",
+                        actual = "New tab landed on error page: ${result.data["title"]?.ifBlank { result.data["url"] } ?: after.title}",
+                        confidence = 0.94f,
+                        retryable = false,
+                        failureCause = de.baumann.browser.ai.model.FailureCause.NAVIGATION_CHANGED,
+                        stateChanged = true
+                    )
+                } else {
+                    VerificationResult(true, "Tab operation complete", result.summary, 0.9f, stateChanged = true)
+                }
+            }
             BrowserOperation.SWITCH_TAB,
             BrowserOperation.CLOSE_TAB,
             BrowserOperation.LIST_TABS -> VerificationResult(true, "Tab operation complete", result.summary, 0.9f, stateChanged = true)
@@ -409,5 +455,30 @@ class ResultVerifier {
         if (rawUrl.isBlank()) return ""
         val normalized = if ("://" !in rawUrl) "https://$rawUrl" else rawUrl
         return runCatching { URI(normalized).host?.lowercase()?.removePrefix("www.").orEmpty() }.getOrDefault("")
+    }
+
+    companion object {
+        private val ERROR_TITLE_PATTERNS = listOf(
+            "error 400", "400 bad request", "error 403", "403 forbidden",
+            "error 404", "404 not found", "page not found",
+            "error 500", "500 internal server error", "error 502", "error 503",
+            "webpage not available", "can't reach this page", "err_name_not_resolved",
+            "err_connection_refused", "err_connection_timed_out"
+        )
+
+        fun isErrorPage(title: String, url: String, visibleText: String = ""): Boolean {
+            val t = title.lowercase()
+            val u = url.lowercase()
+            val body = visibleText.lowercase().take(400)
+            if (u.startsWith("chrome-error://") || u.startsWith("about:neterror")) return true
+            if (ERROR_TITLE_PATTERNS.any { t.contains(it) }) return true
+            if (t.contains("error") && (u.contains("/goto?") || body.contains("that’s an error") || body.contains("that's an error"))) {
+                return true
+            }
+            if (body.contains("400. that’s an error") || body.contains("400. that's an error") || body.contains("the requested url /goto")) {
+                return true
+            }
+            return false
+        }
     }
 }

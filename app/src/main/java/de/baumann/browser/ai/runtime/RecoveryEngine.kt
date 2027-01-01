@@ -66,14 +66,20 @@ class RecoveryEngine(
 
     private var consecutiveNoToolCount = 0
     private var lastNoToolThought = ""
+    private var consecutiveApiErrorCount = 0
+    private var consecutiveMalformedToolCount = 0
+    private var lastExtractFingerprint = ""
+    private var repeatedExtractCount = 0
     private var consecutiveEscapeCount = 0
     private var consecutiveClickAtCount = 0
     private var consecutiveScrollFailCount = 0
+    private val failedScrollTargetsOnState = mutableSetOf<String>()
 
     fun reset() {
         state = RecoveryState.NORMAL
         lastStateKey = ""
         failedActionsOnState.clear()
+        failedScrollTargetsOnState.clear()
         testedStrategiesByOverlay.clear()
         testedStrategiesOnPage.clear()
         completedSummaries.clear()
@@ -82,6 +88,10 @@ class RecoveryEngine(
         verifiedRecords.clear()
         consecutiveNoToolCount = 0
         lastNoToolThought = ""
+        consecutiveApiErrorCount = 0
+        consecutiveMalformedToolCount = 0
+        lastExtractFingerprint = ""
+        repeatedExtractCount = 0
         consecutiveEscapeCount = 0
         consecutiveClickAtCount = 0
         consecutiveScrollFailCount = 0
@@ -106,6 +116,11 @@ class RecoveryEngine(
         val nextKey = buildStateKey(snapshot)
         if (lastStateKey.isNotEmpty() && lastStateKey != nextKey) {
             failedActionsOnState.clear()
+            failedScrollTargetsOnState.clear()
+            if (lastStateKey.substringBefore("|") != snapshot.url) {
+                lastExtractFingerprint = ""
+                repeatedExtractCount = 0
+            }
             // Remove overlay strategy history for overlays that actually disappeared.
             val activeFingerprints = snapshot.overlayInfos.map { it.fingerprint }.toSet()
             val gone = testedStrategiesByOverlay.keys - activeFingerprints
@@ -208,6 +223,38 @@ class RecoveryEngine(
             if (action.operation == BrowserOperation.DISMISS_OVERLAY) {
                 val strat = mapStrategyArg(action.arguments["strategy"])
                 recordStrategyAttempt(before, strat)
+            }
+            if (action.operation == BrowserOperation.SCROLL && !verification.passed) {
+                val targetKey = (action.arguments["heading"] ?: action.arguments["targetText"])?.trim()?.lowercase().orEmpty()
+                if (targetKey.isNotEmpty()) {
+                    failedScrollTargetsOnState.add(targetKey)
+                }
+            }
+            if (action.operation == BrowserOperation.EXTRACT_CONTENT && result is ActionResult.Success && verification.passed) {
+                val excerpt = result.data["excerpt"].orEmpty()
+                val startOff = result.data["startOffset"].orEmpty()
+                val endOff = result.data["endOffset"].orEmpty()
+                val fp = "${after.url}|$startOff-$endOff|${excerpt.hashCode()}"
+                if (excerpt.isNotBlank() && fp == lastExtractFingerprint) {
+                    repeatedExtractCount++
+                    failedActionsOnState.add(sig.key)
+                    val dupTrace = "[VERIFY] EXTRACT_CONTENT returned identical content (${excerpt.length} chars, repeat #${repeatedExtractCount + 1})."
+                    addTrace(dupTrace)
+                    return RecoveryDecision(
+                        nextState = RecoveryState.ESCALATING_STRATEGY,
+                        failureCause = FailureCause.NO_DOM_CHANGE,
+                        recommendedStrategy = EscalationStrategy.ALTERNATIVE_SOURCE,
+                        shouldRefreshState = false,
+                        shouldRetrySameAction = false,
+                        shouldDeduplicate = true,
+                        guidance = "Repeated identical DOM extraction detected (${excerpt.length} chars, offset ${startOff.ifBlank { "0" }}). " +
+                            "Use a specific `query`/`heading` parameter, paginate with `offset=${result.data["endOffset"]?.toIntOrNull() ?: excerpt.length}`, or navigate to the next source.",
+                        traceLines = listOf(dupTrace)
+                    )
+                } else {
+                    lastExtractFingerprint = fp
+                    repeatedExtractCount = 0
+                }
             }
         }
 
@@ -337,6 +384,34 @@ class RecoveryEngine(
             )
         }
 
+        // Handle scroll to target blocked by overlay when no dismiss plan took over
+        if (action is AgentAction.Browser &&
+            action.operation == BrowserOperation.SCROLL &&
+            cause == FailureCause.OVERLAY_BLOCKING
+        ) {
+            val headingOrTarget = action.arguments["heading"] ?: action.arguments["targetText"]
+            if (!headingOrTarget.isNullOrBlank()) {
+                val extractAction = AgentAction.Browser(
+                    BrowserOperation.EXTRACT_CONTENT,
+                    mapOf("query" to headingOrTarget.take(120), "scope" to "section")
+                )
+                val alreadyTriedExtract = signatureOf(extractAction).key in failedActionsOnState
+                if (!alreadyTriedExtract) {
+                    return RecoveryDecision(
+                        nextState = RecoveryState.ESCALATING_STRATEGY,
+                        failureCause = cause,
+                        recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
+                        shouldRefreshState = true,
+                        shouldRetrySameAction = false,
+                        shouldDeduplicate = true,
+                        autoRecoveryAction = extractAction,
+                        guidance = "Target '$headingOrTarget' is occluded by an overlay. Switching directly to DOM section extraction instead of repeating scroll.",
+                        traceLines = traces
+                    )
+                }
+            }
+        }
+
         // Handle stuck scroll -> switch to heading/targetText or extract_content
         if (cause == FailureCause.SCROLL_STUCK && consecutiveScrollFailCount >= 2) {
             return RecoveryDecision(
@@ -458,9 +533,30 @@ class RecoveryEngine(
         )
     }
 
+    fun onApiError(statusCode: Int?, reason: String) {
+        consecutiveApiErrorCount++
+        val codePart = statusCode?.let { "HTTP $it " } ?: ""
+        addTrace("[API_ERROR] ${codePart}planner failure #$consecutiveApiErrorCount: ${reason.take(80)}")
+    }
+
+    fun onMalformedToolCall(detail: String) {
+        consecutiveMalformedToolCount++
+        addTrace("[MALFORMED_TOOL] #$consecutiveMalformedToolCount: ${detail.take(80)}")
+    }
+
+    fun isBlockedScrollTarget(action: AgentAction, snapshot: DomSnapshot): Boolean {
+        if (action !is AgentAction.Browser || action.operation != BrowserOperation.SCROLL) return false
+        val key = buildStateKey(snapshot)
+        if (key != lastStateKey) return false
+        val targetKey = (action.arguments["heading"] ?: action.arguments["targetText"])?.trim()?.lowercase().orEmpty()
+        return targetKey.isNotEmpty() && targetKey in failedScrollTargetsOnState
+    }
+
     fun onToolInvoked() {
         consecutiveNoToolCount = 0
         lastNoToolThought = ""
+        consecutiveApiErrorCount = 0
+        consecutiveMalformedToolCount = 0
     }
 
     /**

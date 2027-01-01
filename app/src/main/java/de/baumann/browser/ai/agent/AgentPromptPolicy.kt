@@ -206,9 +206,11 @@ Interaction & precision rules:
         )
         addTool(
             "extract_content",
-            "Extract underlying article or section text directly from the DOM while ignoring blocking modals, newsletter overlays, cookie banners, nav, and footer clutter.",
+            "Extract underlying article or section text directly from the DOM while ignoring blocking modals, newsletter overlays, cookie banners, nav, and footer clutter. Provide query/heading for targeted section extraction, or offset/maxChars to paginate full page content.",
             JSONObject()
                 .put("query", prop("string", "Optional section heading or topic keyword to extract (e.g. 'Specifications')."))
+                .put("offset", prop("integer", "Optional character start offset for paginating page-level extraction (default 0)."))
+                .put("maxChars", prop("integer", "Optional max characters to return (default 3600, max 8000)."))
         )
         addTool(
             "ocr_screen",
