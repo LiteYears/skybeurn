@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
@@ -30,10 +31,15 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.Chip
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.tabs.TabLayout
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import de.baumann.browser.R
 import de.baumann.browser.ai.model.TaskStatus
 import de.baumann.browser.ai.runtime.AgentTaskRunner
+import de.baumann.browser.ai.security.VaultAccountSummary
 import de.baumann.browser.ai.shizuku.ShizukuConnection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +49,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Full-featured live SkyBrowser AI control sheet offering Chat, Activity Timeline,
- * Logs, inline User Approval Gate, Shizuku status pill, and runtime controls.
+ * encrypted Credential Vault (for all websites), Logs, inline User Approval Gate,
+ * live status indicator, Shizuku status pill, and runtime controls.
  */
 class AgentBottomSheetDialog(
     private val context: Context,
@@ -78,6 +85,7 @@ class AgentBottomSheetDialog(
         } ?: ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, initialHeight)
 
         // Header views
+        val statusDot: View = view.findViewById(R.id.agent_status_dot)
         val statusText: TextView = view.findViewById(R.id.agent_status_text)
         val shizukuPill: TextView = view.findViewById(R.id.agent_shizuku_pill)
         val settingsBtn: ImageButton = view.findViewById(R.id.agent_btn_settings)
@@ -89,6 +97,18 @@ class AgentBottomSheetDialog(
         val approveBtn: MaterialButton = view.findViewById(R.id.agent_btn_approve)
         val denyBtn: MaterialButton = view.findViewById(R.id.agent_btn_deny)
 
+        // Inline Secure Credential Vault prompt card
+        val vaultReqCard: LinearLayout = view.findViewById(R.id.agent_vault_request_card)
+        val vaultReqHostPill: TextView = view.findViewById(R.id.vault_req_host_pill)
+        val vaultReqReason: TextView = view.findViewById(R.id.vault_req_reason)
+        val vaultReqDomain: EditText = view.findViewById(R.id.vault_req_domain)
+        val vaultReqUsername: EditText = view.findViewById(R.id.vault_req_username)
+        val vaultReqPassword: TextInputEditText = view.findViewById(R.id.vault_req_password)
+        val vaultReqSaveSwitch: MaterialSwitch = view.findViewById(R.id.vault_req_save_switch)
+        val vaultReqError: TextView = view.findViewById(R.id.vault_req_error)
+        val vaultReqCancelBtn: MaterialButton = view.findViewById(R.id.vault_req_btn_cancel)
+        val vaultReqSubmitBtn: MaterialButton = view.findViewById(R.id.vault_req_btn_submit)
+
         // Control bar
         val controlBar: LinearLayout = view.findViewById(R.id.agent_control_bar)
         val progressBar: ProgressBar = view.findViewById(R.id.agent_progress)
@@ -97,20 +117,26 @@ class AgentBottomSheetDialog(
         val retryBtn: MaterialButton = view.findViewById(R.id.agent_btn_retry)
         val stopBtn: MaterialButton = view.findViewById(R.id.agent_btn_stop)
 
-        // Tabs & panels
+        // Tabs & panels: Chat | Activity | Vault | Logs
         val tabs: TabLayout = view.findViewById(R.id.agent_tabs)
         val panelChat: LinearLayout = view.findViewById(R.id.agent_panel_chat)
         val panelSteps: LinearLayout = view.findViewById(R.id.agent_panel_steps)
+        val panelVault: LinearLayout = view.findViewById(R.id.agent_panel_vault)
         val panelLogs: LinearLayout = view.findViewById(R.id.agent_panel_logs)
 
         tabs.addTab(tabs.newTab().setText(R.string.sky_agent_tab_chat))
         tabs.addTab(tabs.newTab().setText(R.string.sky_agent_tab_steps))
+        tabs.addTab(tabs.newTab().setText(R.string.sky_agent_tab_vault))
         tabs.addTab(tabs.newTab().setText(R.string.sky_agent_tab_logs))
         tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
                 panelChat.visibility = if (tab.position == 0) View.VISIBLE else View.GONE
                 panelSteps.visibility = if (tab.position == 1) View.VISIBLE else View.GONE
-                panelLogs.visibility = if (tab.position == 2) View.VISIBLE else View.GONE
+                panelVault.visibility = if (tab.position == 2) View.VISIBLE else View.GONE
+                panelLogs.visibility = if (tab.position == 3) View.VISIBLE else View.GONE
+                if (tab.position == 2) {
+                    runner.refreshVaultUi()
+                }
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
             override fun onTabReselected(tab: TabLayout.Tab) {}
@@ -139,6 +165,7 @@ class AgentBottomSheetDialog(
         promptInput.setHorizontallyScrolling(false)
 
         // Quick chips
+        val chipVault: Chip = view.findViewById(R.id.chip_quick_vault)
         val chipInspect: Chip = view.findViewById(R.id.chip_quick_inspect)
         val chipSummarize: Chip = view.findViewById(R.id.chip_quick_summarize)
         val chipApps: Chip = view.findViewById(R.id.chip_quick_apps)
@@ -151,6 +178,28 @@ class AgentBottomSheetDialog(
         stepsRv.layoutManager = LinearLayoutManager(context)
         stepsRv.adapter = stepAdapter
 
+        // Vault panel
+        val vaultCountText: TextView = view.findViewById(R.id.agent_vault_count)
+        val vaultAddBtn: MaterialButton = view.findViewById(R.id.agent_vault_btn_add)
+        val vaultEmpty: LinearLayout = view.findViewById(R.id.agent_vault_empty)
+        val vaultRv: RecyclerView = view.findViewById(R.id.agent_vault_rv)
+        val vaultAdapter = VaultEntryAdapter(
+            onEdit = { entry -> showVaultEntryDialog(existing = entry, prefillDomain = entry.domain) },
+            onDelete = { entry ->
+                MaterialAlertDialogBuilder(context)
+                    .setTitle("Remove account?")
+                    .setMessage("Delete saved credentials for ${entry.label} (${entry.domain}) from this device?")
+                    .setNegativeButton(R.string.app_cancel, null)
+                    .setPositiveButton("Delete") { _, _ ->
+                        runner.deleteVaultEntry(entry.id)
+                        Toast.makeText(context, "Removed from Vault", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
+            }
+        )
+        vaultRv.layoutManager = LinearLayoutManager(context)
+        vaultRv.adapter = vaultAdapter
+
         // Logs panel
         val logsScroll: ScrollView = view.findViewById(R.id.agent_logs_scroll)
         val logsText: TextView = view.findViewById(R.id.agent_logs_text)
@@ -160,6 +209,13 @@ class AgentBottomSheetDialog(
         var lastMessageCount = -1
         var lastLogCount = -1
         var lastImeVisible = false
+        var lastVaultReqTimestamp = -1L
+
+        fun clearVaultPromptInputs() {
+            vaultReqPassword.setText("")
+            vaultReqError.visibility = View.GONE
+            vaultReqError.text = ""
+        }
 
         fun scrollMessagesToBottom() {
             val count = msgAdapter.itemCount
@@ -211,7 +267,7 @@ class AgentBottomSheetDialog(
 
         fun hideKeyboard() {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(promptInput.windowToken, 0)
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
         }
 
         fun dispatchPrompt(raw: String, autoPeekAllowed: Boolean = true) {
@@ -233,7 +289,48 @@ class AgentBottomSheetDialog(
             }
         }
 
-        // Actions
+        // Inline Vault request card wiring
+        vaultReqSaveSwitch.setOnCheckedChangeListener { _, isChecked ->
+            vaultReqSubmitBtn.text = context.getString(
+                if (isChecked) R.string.sky_vault_save_continue else R.string.sky_vault_use_once
+            )
+        }
+        vaultReqCancelBtn.setOnClickListener {
+            hideKeyboard()
+            clearVaultPromptInputs()
+            runner.dismissVaultRequest()
+        }
+        vaultReqSubmitBtn.setOnClickListener {
+            val domain = vaultReqDomain.text?.toString().orEmpty()
+            val username = vaultReqUsername.text?.toString().orEmpty()
+            val password = vaultReqPassword.text?.toString().orEmpty()
+            val savePermanently = vaultReqSaveSwitch.isChecked
+            val result = runner.submitVaultRequest(
+                domain = domain,
+                label = "",
+                username = username,
+                password = password,
+                savePermanently = savePermanently
+            )
+            result.onSuccess { saved ->
+                hideKeyboard()
+                clearVaultPromptInputs()
+                vaultReqUsername.setText("")
+                val modeMsg = if (savePermanently) "encrypted in Vault" else "for this session only"
+                Toast.makeText(context, "Credentials ready for ${saved.domain} ($modeMsg)", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                vaultReqError.text = err.message ?: "Check your credential fields."
+                vaultReqError.visibility = View.VISIBLE
+            }
+        }
+
+        // Vault tab Add button
+        vaultAddBtn.setOnClickListener {
+            hideKeyboard()
+            showVaultEntryDialog(existing = null, prefillDomain = runner.currentActiveHost())
+        }
+
+        // Header & runtime actions
         settingsBtn.setOnClickListener {
             hideKeyboard()
             AgentSettingsDialog.show(context, runner)
@@ -271,6 +368,11 @@ class AgentBottomSheetDialog(
             }
         }
 
+        chipVault.setOnClickListener {
+            hideKeyboard()
+            tabs.getTabAt(2)?.select()
+            runner.openManualVaultPrompt()
+        }
         chipInspect.setOnClickListener { runner.inspectCurrentPage() }
         chipSummarize.setOnClickListener {
             dispatchPrompt("Read this page and summarize its key points clearly.", autoPeekAllowed = false)
@@ -289,6 +391,9 @@ class AgentBottomSheetDialog(
         }
         clearLogsBtn.setOnClickListener { runner.clearLogs() }
 
+        // Ensure fresh host context when opening sheet
+        runner.refreshVaultUi()
+
         // Bind live StateFlow
         uiScope?.cancel()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -300,23 +405,46 @@ class AgentBottomSheetDialog(
                 val status = state.status
                 val modelLabel = state.config.model.substringAfterLast('/')
                 statusText.text = when (status) {
-                    TaskStatus.IDLE -> "Idle · $modelLabel"
+                    TaskStatus.IDLE -> "Ready · $modelLabel"
                     TaskStatus.PLANNING -> {
                         val nextNum = (task?.steps?.size ?: 0) + 1
                         val max = task?.maxSteps ?: state.config.maxSteps
-                        if (max > 0) "Working on #$nextNum/$max…" else "Working on goal (#$nextNum)…"
+                        if (max > 0) "Step $nextNum/$max · Planning…" else "Step $nextNum · Planning…"
                     }
                     TaskStatus.RUNNING -> "Executing action…"
-                    TaskStatus.AWAITING_APPROVAL -> "Waiting for your approval"
-                    TaskStatus.AWAITING_SHIZUKU -> "Waiting for Shizuku permission"
-                    TaskStatus.PAUSED -> "Paused · ${task?.steps?.size ?: 0} actions done"
+                    TaskStatus.AWAITING_APPROVAL -> "Waiting for approval"
+                    TaskStatus.AWAITING_SHIZUKU -> "Waiting for Shizuku"
+                    TaskStatus.PAUSED -> if (state.pendingVaultRequest != null) {
+                        "Waiting for Vault credentials"
+                    } else {
+                        "Paused · ${task?.steps?.size ?: 0} actions"
+                    }
                     TaskStatus.COMPLETED -> "Completed · ${task?.steps?.size ?: 0} actions"
-                    TaskStatus.FAILED -> "Failed · tap Retry or edit goal"
+                    TaskStatus.FAILED -> "Failed · tap Retry"
                     TaskStatus.CANCELLED -> "Stopped"
                 }
 
+                // Live status indicator dot color
+                val dotColorRes = when {
+                    state.pendingVaultRequest != null -> R.color.skyAccentBlue
+                    status == TaskStatus.PLANNING || status == TaskStatus.RUNNING -> R.color.skyAccentBlue
+                    status == TaskStatus.AWAITING_APPROVAL || status == TaskStatus.AWAITING_SHIZUKU || status == TaskStatus.PAUSED -> R.color.skyWarning
+                    status == TaskStatus.COMPLETED -> R.color.skySuccess
+                    status == TaskStatus.FAILED -> R.color.skyError
+                    else -> R.color.skyTextMuted
+                }
+                statusDot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(ContextCompat.getColor(context, dotColorRes))
+                }
+
                 // Shizuku status pill styling
-                shizukuPill.text = "Shizuku: ${state.shizukuLabel}"
+                shizukuPill.text = when (state.shizukuState) {
+                    ShizukuConnection.State.READY -> "Shizuku ✓"
+                    ShizukuConnection.State.BINDER_CONNECTED,
+                    ShizukuConnection.State.PERMISSION_REQUIRED -> "Shizuku !"
+                    else -> "Shizuku"
+                }
                 val shizukuColor = when (state.shizukuState) {
                     ShizukuConnection.State.READY -> R.color.skySuccess
                     ShizukuConnection.State.BINDER_CONNECTED,
@@ -332,6 +460,36 @@ class AgentBottomSheetDialog(
                     approvalText.text = "${pending.riskSummary}\nCapability: ${pending.action.capability.name}\n${pending.reason}"
                 } else {
                     approvalCard.visibility = View.GONE
+                }
+
+                // Inline Credential Vault input card
+                val vaultReq = state.pendingVaultRequest
+                if (vaultReq != null) {
+                    vaultReqCard.visibility = View.VISIBLE
+                    if (vaultReq.timestamp != lastVaultReqTimestamp) {
+                        lastVaultReqTimestamp = vaultReq.timestamp
+                        vaultReqHostPill.text = vaultReq.host.ifBlank { "Any site" }
+                        vaultReqHostPill.visibility = if (vaultReq.host.isNotBlank()) View.VISIBLE else View.GONE
+                        vaultReqReason.text = vaultReq.reason.ifBlank {
+                            "Enter credentials securely for ${vaultReq.host.ifBlank { "this website" }}. Passwords stay encrypted on device and are never sent to the AI."
+                        }
+                        vaultReqDomain.setText(vaultReq.host)
+                        vaultReqPassword.setText("")
+                        vaultReqError.visibility = View.GONE
+                        vaultReqSaveSwitch.isChecked = true
+                        vaultReqSubmitBtn.text = context.getString(R.string.sky_vault_save_continue)
+                        if (vaultReq.host.isNotBlank()) {
+                            vaultReqUsername.requestFocus()
+                        } else {
+                            vaultReqDomain.requestFocus()
+                        }
+                    }
+                } else {
+                    if (vaultReqCard.visibility == View.VISIBLE) {
+                        clearVaultPromptInputs()
+                        vaultReqCard.visibility = View.GONE
+                    }
+                    lastVaultReqTimestamp = -1L
                 }
 
                 // Control bar
@@ -367,6 +525,23 @@ class AgentBottomSheetDialog(
                 val steps = task?.steps.orEmpty()
                 stepsEmpty.visibility = if (steps.isEmpty()) View.VISIBLE else View.GONE
                 stepAdapter.submit(steps)
+
+                // Vault tab
+                val entries = state.vaultEntries
+                val host = state.activeUrlHost
+                vaultCountText.text = when {
+                    entries.isEmpty() -> "0 saved accounts"
+                    entries.size == 1 -> "1 saved account"
+                    else -> "${entries.size} saved accounts"
+                }
+                vaultAddBtn.text = if (host.isNotBlank() && entries.none { it.domain == host }) {
+                    context.getString(R.string.sky_vault_add_current_site, host.take(18))
+                } else {
+                    context.getString(R.string.sky_vault_add_account)
+                }
+                vaultEmpty.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
+                vaultRv.visibility = if (entries.isEmpty()) View.GONE else View.VISIBLE
+                vaultAdapter.submit(entries)
 
                 // Logs — update only when log count changed so text selection stays usable
                 if (state.logs.size != lastLogCount) {
@@ -420,6 +595,7 @@ class AgentBottomSheetDialog(
         }
 
         sheet.setOnDismissListener {
+            clearVaultPromptInputs()
             hideKeyboard()
             uiScope?.cancel()
             uiScope = null
@@ -428,5 +604,55 @@ class AgentBottomSheetDialog(
 
         dialog = sheet
         sheet.show()
+    }
+
+    private fun showVaultEntryDialog(existing: VaultAccountSummary?, prefillDomain: String) {
+        val dlgView = LayoutInflater.from(context).inflate(R.layout.dialog_sky_vault_entry, null)
+        val domainInput: TextInputEditText = dlgView.findViewById(R.id.vault_dialog_domain)
+        val labelInput: TextInputEditText = dlgView.findViewById(R.id.vault_dialog_label)
+        val usernameInput: TextInputEditText = dlgView.findViewById(R.id.vault_dialog_username)
+        val passwordLayout: TextInputLayout = dlgView.findViewById(R.id.vault_dialog_password_layout)
+        val passwordInput: TextInputEditText = dlgView.findViewById(R.id.vault_dialog_password)
+        val errorText: TextView = dlgView.findViewById(R.id.vault_dialog_error)
+
+        if (existing != null) {
+            domainInput.setText(existing.domain)
+            labelInput.setText(existing.label)
+            usernameInput.setText(existing.username)
+            passwordLayout.hint = context.getString(R.string.sky_vault_password_keep_hint)
+        } else {
+            domainInput.setText(prefillDomain)
+            passwordLayout.hint = context.getString(R.string.sky_vault_password_hint)
+        }
+
+        val alert = MaterialAlertDialogBuilder(context)
+            .setTitle(if (existing == null) "Add Vault Account" else "Edit Vault Account")
+            .setView(dlgView)
+            .setNegativeButton(R.string.app_cancel, null)
+            .setPositiveButton("Save", null)
+            .create()
+
+        alert.setOnShowListener {
+            val saveBtn = alert.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            saveBtn.setOnClickListener {
+                val res = runner.saveVaultEntry(
+                    domain = domainInput.text?.toString().orEmpty(),
+                    label = labelInput.text?.toString().orEmpty(),
+                    username = usernameInput.text?.toString().orEmpty(),
+                    password = passwordInput.text?.toString().orEmpty(),
+                    existingId = existing?.id
+                )
+                res.onSuccess { saved ->
+                    passwordInput.setText("")
+                    Toast.makeText(context, "Saved encrypted login for ${saved.domain}", Toast.LENGTH_SHORT).show()
+                    alert.dismiss()
+                }.onFailure { err ->
+                    errorText.text = err.message ?: "Invalid credential details."
+                    errorText.visibility = View.VISIBLE
+                }
+            }
+        }
+        alert.setOnDismissListener { passwordInput.setText("") }
+        alert.show()
     }
 }

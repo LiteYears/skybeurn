@@ -55,6 +55,9 @@ class AgentTaskRunner(private val appContext: Context) {
         val shizukuLabel: String = "Unavailable",
         val shizukuUid: Int = -1,
         val pendingApproval: PendingApproval? = null,
+        val pendingVaultRequest: de.baumann.browser.ai.security.PendingVaultRequest? = null,
+        val vaultEntries: List<de.baumann.browser.ai.security.VaultAccountSummary> = emptyList(),
+        val activeUrlHost: String = "",
         val isTestingConnection: Boolean = false,
         val transientStatus: String? = null
     ) {
@@ -72,6 +75,10 @@ class AgentTaskRunner(private val appContext: Context) {
     private val researchOrchestrator = de.baumann.browser.ai.research.ResearchOrchestrator()
     private val budgetTracker = ExecutionBudgetTracker()
     private val recoveryEngine = RecoveryEngine(overlayController)
+    private val pageCache = PageActionCache()
+    private val taskPlanner = TaskActionPlanner()
+    private val loginAuthTracker = LoginAuthTracker()
+    val credentialVault = de.baumann.browser.ai.security.CredentialVault(appContext)
     private val visionEngine = VisionEngine()
     private val ocrEngine = de.baumann.browser.ai.vision.VisionOcrEngine()
     private val verifier = ResultVerifier()
@@ -83,6 +90,8 @@ class AgentTaskRunner(private val appContext: Context) {
     private var activeJob: Job? = null
     private var pausedFlag = false
     private var approvedActionOnce: AgentAction.Device? = null
+    private var activeSessionSecrets: Set<String> = emptySet()
+    @Volatile private var lastExtractedContext: String = ""
 
     val shizukuConnection = ShizukuConnection { nextState ->
         _uiState.update {
@@ -114,17 +123,38 @@ class AgentTaskRunner(private val appContext: Context) {
         } else {
             persisted.messages
         }
+        val sanitizedPersistedTask = persisted.task?.let { t ->
+            t.copy(goal = de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(t.goal))
+        }
+        val sanitizedMessages = introMessages.map { m ->
+            m.copy(text = de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(m.text))
+        }
+        if (sanitizedPersistedTask != null) {
+            loginAuthTracker.startTask(sanitizedPersistedTask.goal)
+            taskPlanner.startTask(sanitizedPersistedTask.goal)
+        }
         _uiState.value = UiState(
             config = config,
-            task = persisted.task,
-            messages = introMessages,
+            task = sanitizedPersistedTask,
+            messages = sanitizedMessages,
             shizukuState = shizukuConnection.state,
             shizukuLabel = shizukuConnection.statusLabel(),
-            shizukuUid = shizukuConnection.uid()
+            shizukuUid = shizukuConnection.uid(),
+            vaultEntries = credentialVault.listSummaries()
         )
         runCatching { shizukuConnection.register() }
         log("INFO", "Runtime", "Initialized SkyBrowser AI Agent runtime")
     }
+
+    private val remotePlaywrightClient = de.baumann.browser.ai.browser.RemotePlaywrightClient(
+        endpointProvider = { _uiState.value.config.remotePlaywrightEndpoint },
+        apiKeyProvider = { _uiState.value.config.remotePlaywrightApiKey },
+        currentUrlProvider = { _uiState.value.task?.activeUrl.orEmpty() }
+    )
+    @Volatile
+    private var lastObservedSnapshotForRouting: DomSnapshot = DomSnapshot()
+    @Volatile
+    private var nativeScrollExhaustedForRouting: Boolean = false
 
     fun attachBrowserBridge(bridge: BrowserTabBridge) {
         tabBridge = bridge
@@ -138,10 +168,28 @@ class AgentTaskRunner(private val appContext: Context) {
             typingSpeedProvider = { _uiState.value.config.typingSpeed },
             onStateInvalidated = { reason -> stateSynchronizer.invalidate(reason) },
             navigationTracker = navigationTracker,
-            researchOrchestrator = researchOrchestrator
+            researchOrchestrator = researchOrchestrator,
+            credentialVault = credentialVault
         )
         val deviceExecutor = ShizukuDeviceAgent(appContext, shizukuConnection)
-        router = HybridActionRouter(shizukuConnection, browserExecutor, deviceExecutor)
+        router = HybridActionRouter(
+            shizuku = shizukuConnection,
+            browserExecutor = browserExecutor,
+            deviceExecutor = deviceExecutor,
+            remotePlaywrightExecutor = remotePlaywrightClient,
+            surfaceSelector = { action ->
+                de.baumann.browser.ai.browser.ExecutionSurfaceSelector.selectSurface(
+                    action = action,
+                    snapshot = lastObservedSnapshotForRouting,
+                    config = _uiState.value.config,
+                    crossOriginFailureCount = recoveryEngine.crossOriginFailureCount(),
+                    nativeScrollExhausted = nativeScrollExhaustedForRouting
+                )
+            },
+            onSurfaceRouted = { action, selection ->
+                log("INFO", "Surface", "Escalated ${action.operation.name} to secondary REMOTE_PLAYWRIGHT (${selection.reason})")
+            }
+        )
         log("INFO", "Bridge", "Attached active BrowserTabBridge")
     }
 
@@ -200,11 +248,22 @@ class AgentTaskRunner(private val appContext: Context) {
     }
 
     fun startGoal(rawGoal: String) {
-        val goal = rawGoal.trim()
-        if (goal.isEmpty()) return
+        val trimmed = rawGoal.trim()
+        if (trimmed.isEmpty()) return
+
+        // Redact any plaintext passwords/secrets before saving to chat, task state, logs, or checkpoints.
+        val redaction = de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecretsWithMatches(trimmed)
+        val goal = redaction.sanitizedText
+        activeSessionSecrets = redaction.secretsFound
 
         val config = _uiState.value.config
         addMessage(ChatMessage(role = MessageRole.USER, text = goal))
+        if (redaction.hadSecrets) {
+            val securityNotice = "Security notice: a password or secret in your task text was redacted from chat history, logs, and saved state. " +
+                "Please change any exposed password immediately, sign out other sessions, and enter passwords directly in the browser rather than inside task prompts."
+            addMessage(ChatMessage(role = MessageRole.SYSTEM, text = securityNotice))
+            log("WARN", "Security", "Redacted inline credential from goal prompt before persistence/logging")
+        }
 
         if (!config.isConfigured) {
             val hint = "Please set your API key and model in SkyBrowser AI Settings (tap the gear icon) before running autonomous tasks."
@@ -222,6 +281,13 @@ class AgentTaskRunner(private val appContext: Context) {
         pausedFlag = false
         approvedActionOnce = null
         recoveryEngine.reset()
+        pageCache.clear()
+        taskPlanner.startTask(goal)
+        remotePlaywrightClient.resetSession()
+        nativeScrollExhaustedForRouting = false
+        lastExtractedContext = ""
+        recoveryEngine.navigationProhibited = taskPlanner.constraints.noNavigationAfterLoad
+        loginAuthTracker.startTask(goal)
         navigationTracker.reset()
         budgetTracker.config = config.budgetConfig
         budgetTracker.reset()
@@ -240,6 +306,9 @@ class AgentTaskRunner(private val appContext: Context) {
             cursorController?.setStatusLabel("Working…")
         }
         log("INFO", "Task", "Started goal: $goal")
+        if (loginAuthTracker.isActive) {
+            log("INFO", "LoginAuth", "Login/account-verification workflow active (financial controls guarded; identity check required)")
+        }
         launchLoop(task)
     }
 
@@ -275,9 +344,19 @@ class AgentTaskRunner(private val appContext: Context) {
     fun stopTask(reason: String = "Stopped by user.") {
         pausedFlag = false
         approvedActionOnce = null
+        activeSessionSecrets = emptySet()
+        credentialVault.clearSessionEntries()
         cursorController?.hide(immediately = true)
         stopCurrentJobOnly()
-        _uiState.update { it.copy(pendingApproval = null, streamingThought = "", transientStatus = null) }
+        _uiState.update {
+            it.copy(
+                pendingApproval = null,
+                pendingVaultRequest = null,
+                vaultEntries = credentialVault.listSummaries(),
+                streamingThought = "",
+                transientStatus = null
+            )
+        }
         val current = _uiState.value.task
         if (current != null && (current.status.isActive || current.status == TaskStatus.PAUSED)) {
             val cancelled = current.copy(
@@ -350,13 +429,21 @@ class AgentTaskRunner(private val appContext: Context) {
         AgentForegroundService.hide(appContext)
         checkpointStore.clear()
         recoveryEngine.reset()
+        pageCache.clear()
+        taskPlanner.reset()
+        remotePlaywrightClient.resetSession()
+        nativeScrollExhaustedForRouting = false
+        lastExtractedContext = ""
         navigationTracker.reset()
         budgetTracker.reset()
         researchOrchestrator.clear()
+        credentialVault.clearSessionEntries()
         _uiState.update {
             it.copy(
                 task = null,
                 pendingApproval = null,
+                pendingVaultRequest = null,
+                vaultEntries = credentialVault.listSummaries(),
                 streamingThought = "",
                 transientStatus = null,
                 messages = listOf(
@@ -365,6 +452,91 @@ class AgentTaskRunner(private val appContext: Context) {
             )
         }
         log("INFO", "Runtime", "Cleared task history & checkpoints")
+    }
+
+    fun currentActiveHost(): String {
+        val url = runCatching { tabBridge?.activeWebView()?.url.orEmpty() }.getOrDefault("")
+            .ifBlank { _uiState.value.task?.activeUrl.orEmpty() }
+        return de.baumann.browser.ai.security.VaultDomainMatcher.extractHost(url)
+    }
+
+    fun refreshVaultUi() {
+        _uiState.update {
+            it.copy(
+                vaultEntries = credentialVault.listSummaries(),
+                activeUrlHost = currentActiveHost()
+            )
+        }
+    }
+
+    fun saveVaultEntry(
+        domain: String,
+        label: String,
+        username: String,
+        password: String,
+        existingId: String? = null
+    ): Result<de.baumann.browser.ai.security.VaultAccountSummary> {
+        val res = credentialVault.saveEntry(domain, label, username, password, existingId)
+        res.onSuccess { saved ->
+            _uiState.update { it.copy(vaultEntries = credentialVault.listSummaries()) }
+            log("INFO", "Vault", "Saved encrypted credentials for ${saved.domain} (${saved.maskedUsername})")
+        }
+        return res
+    }
+
+    fun deleteVaultEntry(id: String) {
+        if (credentialVault.deleteEntry(id)) {
+            _uiState.update { it.copy(vaultEntries = credentialVault.listSummaries()) }
+            log("INFO", "Vault", "Deleted vault entry")
+        }
+    }
+
+    fun openManualVaultPrompt(hostOverride: String = "") {
+        val host = hostOverride.ifBlank { currentActiveHost() }
+        _uiState.update {
+            it.copy(
+                activeUrlHost = host,
+                pendingVaultRequest = de.baumann.browser.ai.security.PendingVaultRequest(
+                    host = host,
+                    field = "password",
+                    reason = "Add encrypted credentials for any website. Passwords are stored locally with Android Keystore encryption and never sent to the AI."
+                )
+            )
+        }
+    }
+
+    fun submitVaultRequest(
+        domain: String,
+        label: String,
+        username: String,
+        password: String,
+        savePermanently: Boolean
+    ): Result<de.baumann.browser.ai.security.VaultAccountSummary> {
+        val result = if (savePermanently) {
+            credentialVault.saveEntry(domain, label, username, password)
+        } else {
+            credentialVault.setOneTimeSessionEntry(domain, label, username, password)
+        }
+        result.onSuccess { saved ->
+            val modeLabel = if (savePermanently) "saved encrypted" else "one-time session"
+            _uiState.update {
+                it.copy(
+                    pendingVaultRequest = null,
+                    vaultEntries = credentialVault.listSummaries(),
+                    activeUrlHost = saved.domain
+                )
+            }
+            log("INFO", "Vault", "Provided $modeLabel credentials for ${saved.domain} (${saved.maskedUsername})")
+            val current = _uiState.value.task
+            if (current != null && current.status == TaskStatus.PAUSED) {
+                resumeTask()
+            }
+        }
+        return result
+    }
+
+    fun dismissVaultRequest() {
+        _uiState.update { it.copy(pendingVaultRequest = null) }
     }
 
     fun clearLogs() {
@@ -408,6 +580,7 @@ class AgentTaskRunner(private val appContext: Context) {
                 is ActionResult.Rejected -> "Rejected: ${result.reason}"
                 ActionResult.NeedsShizukuPermission -> "Shizuku permission is required. Tap the Shizuku badge above to grant access."
                 ActionResult.NeedsUserConfirmation -> "This action requires explicit approval in the approval banner."
+                is ActionResult.NeedsVaultCredentials -> "Enter credentials for '${result.host}' in the Vault prompt."
             }
             val verification = verifier.verify(action, result, DomSnapshot(), DomSnapshot())
             val currentTask = _uiState.value.task ?: AgentTask(
@@ -445,6 +618,8 @@ class AgentTaskRunner(private val appContext: Context) {
             var consecutiveTruncations = 0
             var prematureCompleteAttempts = 0
             var lastFailedScrollTarget = ""
+            var lastFailureCauseForOcr = de.baumann.browser.ai.model.FailureCause.NONE
+            var lastBaseUrlForReset = ""
             val visitedUrls = mutableListOf<String>()
             val retryBackoffsMs = longArrayOf(900L, 1800L, 3000L)
 
@@ -460,7 +635,7 @@ class AgentTaskRunner(private val appContext: Context) {
 
                     val stepIndex = task.steps.size + 1
                     val prevStep = task.steps.lastOrNull()
-                    // Always synchronize fresh state when invalidated or stale; never trust old DOM snapshot for current viewport.
+                    // Always synchronize fresh state when invalidated or stale; keep OCR strictly fallback-only.
                     val syncedState = stateSynchronizer.refresh(
                         webView = activeBridge.activeWebView(),
                         tabBridge = activeBridge,
@@ -469,15 +644,27 @@ class AgentTaskRunner(private val appContext: Context) {
                         ocrEngine = ocrEngine,
                         allowOcr = config.enableOcrGrounding,
                         ocrNeeded = { snap ->
-                            snap.elements.size < 10 ||
-                                snap.hasCanvas ||
-                                snap.overlayInfos.isNotEmpty() ||
-                                snap.overlays.isNotEmpty() ||
-                                (prevStep != null && prevStep.verificationStatus != VerificationStatus.VERIFIED)
+                            de.baumann.browser.ai.browser.OcrFallbackPolicy.shouldAutoRunOcr(
+                                snapshot = snap,
+                                lastFailureCause = lastFailureCauseForOcr,
+                                loginActive = loginAuthTracker.isActive
+                            ).shouldRunOcr
                         }
                     )
                     val beforeSnap = syncedState.snapshot
+                    lastObservedSnapshotForRouting = beforeSnap
+                    val currBaseUrl = PageActionCache.stripFragment(beforeSnap.url)
+                    if (currBaseUrl.isNotBlank() && currBaseUrl != lastBaseUrlForReset) {
+                        lastBaseUrlForReset = currBaseUrl
+                        nativeScrollExhaustedForRouting = false
+                        lastExtractedContext = ""
+                        lastFailureCauseForOcr = de.baumann.browser.ai.model.FailureCause.NONE
+                    }
                     recoveryEngine.onStateObserved(beforeSnap)
+                    pageCache.onSnapshotObserved(beforeSnap)
+                    taskPlanner.onSnapshotObserved(beforeSnap, pageCache)
+                    recoveryEngine.navigationProhibited = taskPlanner.constraints.noNavigationAfterLoad
+                    loginAuthTracker.onSnapshotObserved(beforeSnap)
                     researchOrchestrator.recordSourceVisited(beforeSnap.url, beforeSnap.title, beforeSnap.activeTabIndex)
                     // Automatically harvest distinct candidate domains from search results and articles.
                     if (researchOrchestrator.ledger.isMultiSiteResearch && beforeSnap.url.isNotBlank()) {
@@ -563,6 +750,13 @@ class AgentTaskRunner(private val appContext: Context) {
                         }
 
                         val structuredState = recoveryEngine.buildStructuredTaskState(task.goal, beforeSnap)
+                        val compactTaskState = taskPlanner.buildCompactState(
+                            snapshot = beforeSnap,
+                            cache = pageCache,
+                            budgetUsed = budgetTracker.snapshot().totalBrowserOperations,
+                            budgetLimit = config.budgetConfig.maxTotalBrowserOperations,
+                            reservedVerificationOps = config.budgetConfig.reservedVerificationOperations
+                        ).toPromptBlock()
                         _uiState.update { it.copy(streamingThought = "") }
                         if (config.showLiveCursor) {
                             cursorController?.setStatusLabel("Thinking…")
@@ -583,6 +777,10 @@ class AgentTaskRunner(private val appContext: Context) {
                             budgetSummary = budgetTracker.formatSummary(),
                             forceToolChoice = nextForceToolChoice,
                             compactMode = compactRetryMode,
+                            loginStateSummary = loginAuthTracker.toPromptSummary(),
+                            vaultSummary = credentialVault.buildPromptSummary(beforeSnap.url),
+                            compactTaskState = compactTaskState,
+                            lastExtractedContent = lastExtractedContext,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
@@ -651,6 +849,35 @@ class AgentTaskRunner(private val appContext: Context) {
                         if (turn.isComplete) {
                             recoveryEngine.onToolInvoked()
                             nudgeWarning = null
+                            if (loginAuthTracker.isActive) {
+                                val loginAudit = loginAuthTracker.auditCompletion()
+                                if (!loginAudit.passed) {
+                                    prematureCompleteAttempts++
+                                    if (prematureCompleteAttempts < 3) {
+                                        nudgeWarning = "ACCOUNT VERIFICATION INCOMPLETE (not marked complete): ${loginAudit.missingSummary}. " +
+                                            "Open the Profile/Account menu and verify account identity (email or ID) without touching any trading controls."
+                                        nextForceToolChoice = true
+                                        log("WARN", "LoginAuth", "Rejected premature completion (#$prematureCompleteAttempts/3): ${loginAudit.missingSummary}")
+                                        delay(200L)
+                                        continue
+                                    }
+                                    val incompleteMsg = "INCOMPLETE ACCOUNT VERIFICATION (${loginAudit.missingSummary}).\n\n" +
+                                        "Dashboard detected: ${loginAudit.dashboardDetected} | Account identity verified: ${loginAudit.accountIdentityVerified}\n" +
+                                        "Stopped safely without touching trading/financial controls."
+                                    val paused = task.copy(
+                                        status = TaskStatus.PAUSED,
+                                        finalSummary = incompleteMsg,
+                                        lastError = "Account identity not verified: ${loginAudit.missingSummary}",
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                    updateTask(paused)
+                                    addMessage(ChatMessage(role = MessageRole.AGENT, text = incompleteMsg))
+                                    log("WARN", "Task", "Paused incomplete login verification (not marked Completed): ${loginAudit.missingSummary}")
+                                    if (config.showLiveCursor) cursorController?.setStatusLabel("Verify account")
+                                    updateNotification(paused, actionLabel = "Account verification incomplete")
+                                    return@launch
+                                }
+                            }
                             if (researchOrchestrator.ledger.isMultiSiteResearch) {
                                 val audit = researchOrchestrator.auditCompletionReadiness()
                                 if (!audit.passed) {
@@ -682,7 +909,12 @@ class AgentTaskRunner(private val appContext: Context) {
                                 }
                                 researchOrchestrator.markReportCompleted()
                             }
-                            val summary = turn.completionSummary.ifBlank { "Task completed." }
+                            activeSessionSecrets = emptySet()
+                            credentialVault.clearSessionEntries()
+                            _uiState.update { it.copy(vaultEntries = credentialVault.listSummaries(), pendingVaultRequest = null) }
+                            val summary = de.baumann.browser.ai.security.CredentialRedactor.maskSecrets(
+                                turn.completionSummary.ifBlank { "Task completed." }
+                            )
                             val done = task.copy(
                                 status = TaskStatus.COMPLETED,
                                 finalSummary = summary,
@@ -787,10 +1019,9 @@ class AgentTaskRunner(private val appContext: Context) {
                             recoveryEngine.onToolInvoked()
                             consecutiveTruncations = 0
                             nudgeWarning = null
-                            // Deduplicate identical failed actions or blocked scroll targets on an unchanged browser state.
-                            if (recoveryEngine.isDuplicateFailedAction(turn.action, beforeSnap) ||
-                                recoveryEngine.isBlockedScrollTarget(turn.action, beforeSnap)
-                            ) {
+                            // Deduplicate ANY action (failed OR zero-change) on an unchanged browser state.
+                            val dupBlock = recoveryEngine.checkDuplicateActionOnUnchangedState(turn.action, beforeSnap)
+                            if (dupBlock != null || recoveryEngine.isBlockedScrollTarget(turn.action, beforeSnap)) {
                                 val primary = overlayController.primaryBlockingOverlay(beforeSnap)
                                 if (primary != null) {
                                     val plan = overlayController.planResolution(
@@ -802,7 +1033,7 @@ class AgentTaskRunner(private val appContext: Context) {
                                     plan.traceLines.forEach { recoveryEngine.addTrace(it) }
                                     if (plan.action != null) {
                                         plannedAction = plan.action
-                                        stepThought = "Deduplicated failed action; escalating to ${plan.strategy.label}."
+                                        stepThought = "Deduplicated unchanged-state action; escalating to ${plan.strategy.label}."
                                         log("WARN", "Recovery", "Dedup blocked repeated ${describeActionName(turn.action)}; escalating to ${plan.strategy.name}")
                                     } else {
                                         nudgeWarning = plan.explanation
@@ -810,10 +1041,17 @@ class AgentTaskRunner(private val appContext: Context) {
                                         continue
                                     }
                                 } else {
-                                    nudgeWarning = "BLOCKED REPEAT: `${describeActionName(turn.action)}` already failed or is blocked on this exact unchanged state. Choose a DIFFERENT strategy (e.g., `extract_content` or navigate to another source)."
+                                    val reasonText = dupBlock?.reason
+                                        ?: "`${describeActionName(turn.action)}` is blocked on this exact unchanged state."
+                                    val navHint = if (recoveryEngine.navigationProhibited) {
+                                        "Choose a genuinely different strategy on this page without navigating."
+                                    } else {
+                                        "Choose a genuinely different strategy or target."
+                                    }
+                                    nudgeWarning = "BLOCKED REPEAT: $reasonText $navHint"
                                     nextForceToolChoice = true
-                                    log("WARN", "Recovery", "Dedup blocked repeated failed action ${describeActionName(turn.action)}")
-                                    delay(200L)
+                                    log("WARN", "Recovery", "Dedup blocked unchanged-state repeat: ${describeActionName(turn.action)}")
+                                    delay(150L)
                                     continue
                                 }
                             } else {
@@ -880,7 +1118,14 @@ class AgentTaskRunner(private val appContext: Context) {
                             ?: "page:${effectiveAction.arguments["offset"] ?: "0"}"
                         val gate = researchOrchestrator.checkExtractionAllowed(beforeSnap.url, queryArg)
                         if (!gate.allowed) {
-                            nudgeWarning = "SOURCE DIVERSITY GATE: ${gate.reason} NEXT: ${gate.recommendedAction}"
+                            nudgeWarning = if (researchOrchestrator.ledger.isMultiSiteResearch) {
+                                "SOURCE DIVERSITY GATE: ${gate.reason} NEXT: ${gate.recommendedAction}"
+                            } else {
+                                val hint = if (lastExtractedContext.isNotBlank()) {
+                                    "Use LATEST EXTRACTED CONTENT already attached below and call `complete_task` if it answers the goal."
+                                } else gate.recommendedAction
+                                "EXTRACTION SKIPPED: ${gate.reason} NEXT: $hint"
+                            }
                             log("WARN", "SourceGate", gate.reason)
                             nextForceToolChoice = true
                             delay(150L)
@@ -889,6 +1134,93 @@ class AgentTaskRunner(private val appContext: Context) {
                     }
 
                     val actionToRun = effectiveAction
+
+                    // 1. Preserve original task constraints (block same-page #fragment URLs and prohibited nav).
+                    if (actionToRun is AgentAction.Browser) {
+                        val constraintDecision = taskPlanner.checkConstraints(actionToRun, beforeSnap.url)
+                        if (!constraintDecision.allowed) {
+                            nudgeWarning = "CONSTRAINT BLOCKED: ${constraintDecision.reason} ${constraintDecision.suggestedAction}"
+                            log("WARN", "ConstraintGuard", constraintDecision.reason)
+                            nextForceToolChoice = true
+                            delay(100L)
+                            continue
+                        }
+
+                        // 2. Skip redundant scrolls when DOM geometry already confirms target visibility or boundary.
+                        val scrollDecision = taskPlanner.checkRedundantScroll(actionToRun, beforeSnap, pageCache)
+                        if (!scrollDecision.allowed) {
+                            nudgeWarning = "SKIPPED REDUNDANT SCROLL: ${scrollDecision.reason} NEXT: ${scrollDecision.suggestedAction}"
+                            log("INFO", "ScrollGuard", scrollDecision.reason)
+                            nextForceToolChoice = true
+                            delay(100L)
+                            continue
+                        }
+
+                        // 3. Deduplicate repeated read/OCR/heading/extraction actions on unchanged page state.
+                        val cacheHit = pageCache.checkDuplicateReadAction(actionToRun.operation, actionToRun.arguments, beforeSnap)
+                        if (cacheHit != null) {
+                            nudgeWarning = "${cacheHit.guidance} NEXT: ${taskPlanner.nextActionGuidance(beforeSnap, pageCache)}"
+                            log("INFO", "ActionCache", "${cacheHit.reason}: skipped duplicate ${actionToRun.operation.name} (hits=${pageCache.cacheHitsCount})")
+                            nextForceToolChoice = true
+                            delay(100L)
+                            continue
+                        }
+
+                        // 4. DOM/a11y-first gate: satisfy explicit ocr_screen from semantic structure when possible.
+                        if (actionToRun.operation == de.baumann.browser.ai.BrowserOperation.OCR_SCREEN) {
+                            val domHit = de.baumann.browser.ai.browser.OcrFallbackPolicy.tryResolveQueryWithoutOcr(
+                                query = actionToRun.arguments["query"],
+                                snapshot = beforeSnap,
+                                cache = pageCache
+                            )
+                            if (domHit != null) {
+                                nudgeWarning = "OCR SKIPPED (DOM-FIRST ${domHit.source}): ${domHit.summary}"
+                                log("INFO", "OcrFallback", "Skipped ocr_screen — resolved via ${domHit.source}")
+                                nextForceToolChoice = true
+                                delay(100L)
+                                continue
+                            }
+                        }
+
+                        // 5. Final universal guard against repeating any unchanged-state action (even auto-recovery).
+                        val universalDup = recoveryEngine.checkDuplicateActionOnUnchangedState(actionToRun, beforeSnap)
+                        if (universalDup != null) {
+                            nudgeWarning = "BLOCKED REPEAT: ${universalDup.reason} Choose a genuinely different action or strategy."
+                            log("WARN", "Recovery", "Universal dedup blocked ${actionToRun.operation.name}: ${universalDup.reason}")
+                            nextForceToolChoice = true
+                            delay(100L)
+                            continue
+                        }
+                    }
+
+                    // Safety guard: never touch trading/financial controls during login/account verification tasks,
+                    // and stop repeating overlay dismissal loops once the dashboard has loaded without blockers.
+                    if (actionToRun is AgentAction.Browser && loginAuthTracker.isActive) {
+                        val safety = loginAuthTracker.checkFinancialSafety(
+                            operationName = actionToRun.operation.name,
+                            args = actionToRun.arguments,
+                            snapshot = beforeSnap
+                        )
+                        if (!safety.allowed) {
+                            nudgeWarning = "SAFETY GUARD: ${safety.reason}"
+                            log("WARN", "SafetyGuard", safety.reason)
+                            nextForceToolChoice = true
+                            delay(150L)
+                            continue
+                        }
+                        if (actionToRun.operation == de.baumann.browser.ai.BrowserOperation.DISMISS_OVERLAY &&
+                            loginAuthTracker.dashboardDetected &&
+                            beforeSnap.blockingOverlays.isEmpty()
+                        ) {
+                            loginAuthTracker.onOverlayDismissAttempted()
+                            nudgeWarning = "No blocking overlay detected on the dashboard. Stop dismissing overlays — open the Account/Profile menu via `ocr_screen` + `click_at` to verify account identity."
+                            log("WARN", "LoginAuth", "Skipped redundant dismiss_overlay after dashboard load")
+                            nextForceToolChoice = true
+                            delay(150L)
+                            continue
+                        }
+                    }
+
                     // Enforce execution budgets before dispatching any browser action.
                     val budgetCheck = budgetTracker.checkBeforeAction(actionToRun)
                     if (!budgetCheck.allowed) {
@@ -958,15 +1290,78 @@ class AgentTaskRunner(private val appContext: Context) {
                             updateNotification(waiting, actionLabel = "Shizuku permission needed")
                             return@launch
                         }
+                        if (finalResult is ActionResult.NeedsVaultCredentials) {
+                            val req = de.baumann.browser.ai.security.PendingVaultRequest(
+                                host = finalResult.host,
+                                field = finalResult.field,
+                                reason = finalResult.reason
+                            )
+                            val waiting = task.copy(
+                                status = TaskStatus.PAUSED,
+                                activeUrl = beforeSnap.url,
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            updateTask(waiting)
+                            _uiState.update {
+                                it.copy(
+                                    pendingVaultRequest = req,
+                                    activeUrlHost = finalResult.host
+                                )
+                            }
+                            addMessage(
+                                ChatMessage(
+                                    role = MessageRole.SYSTEM,
+                                    text = "Credentials needed for ${finalResult.host}. Enter them securely in the Vault card above (saved encrypted on device or used once in memory) to continue."
+                                )
+                            )
+                            if (config.showLiveCursor) {
+                                cursorController?.setStatusLabel("Vault input needed")
+                            }
+                            log("INFO", "Vault", "Paused waiting for vault credentials for ${finalResult.host}")
+                            updateNotification(waiting, actionLabel = "Vault credentials needed for ${finalResult.host}")
+                            return@launch
+                        }
 
-                        // Mandatory post-action state refresh and verification
-                        val postState = stateSynchronizer.refresh(
-                            webView = activeBridge.activeWebView(),
-                            tabBridge = activeBridge,
-                            domObserver = domObserver,
-                            force = true
+                        // Skip redundant full DOM/OCR refreshes after read-only operations.
+                        val isReadOnlyOp = actionToRun is AgentAction.Browser && actionToRun.operation in setOf(
+                            de.baumann.browser.ai.BrowserOperation.OCR_SCREEN,
+                            de.baumann.browser.ai.BrowserOperation.FIND_HEADING,
+                            de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT,
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_CONTENT,
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_SECTION,
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_PAGE_CONTENT,
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_ELEMENT,
+                            de.baumann.browser.ai.BrowserOperation.READ_PAGE,
+                            de.baumann.browser.ai.BrowserOperation.LIST_TABS,
+                            de.baumann.browser.ai.BrowserOperation.CAPTURE_SCREENSHOT,
+                            de.baumann.browser.ai.BrowserOperation.RECORD_PRODUCT_SPEC,
+                            de.baumann.browser.ai.BrowserOperation.GET_RESEARCH_STATUS
                         )
-                        afterSnap = postState.snapshot
+                        afterSnap = if (isReadOnlyOp) {
+                            beforeSnap
+                        } else {
+                            val postState = stateSynchronizer.refresh(
+                                webView = activeBridge.activeWebView(),
+                                tabBridge = activeBridge,
+                                domObserver = domObserver,
+                                force = true,
+                                ocrEngine = ocrEngine,
+                                allowOcr = config.enableOcrGrounding,
+                                ocrNeeded = { snap ->
+                                    de.baumann.browser.ai.browser.OcrFallbackPolicy.shouldAutoRunOcr(
+                                        snapshot = snap,
+                                        lastFailureCause = lastFailureCauseForOcr,
+                                        loginActive = loginAuthTracker.isActive
+                                    ).shouldRunOcr
+                                }
+                            )
+                            postState.snapshot
+                        }
+                        lastObservedSnapshotForRouting = afterSnap
+                        pageCache.onSnapshotObserved(afterSnap)
+                        recordActionIntoPageCache(actionToRun, finalResult, afterSnap)
+                        taskPlanner.onSnapshotObserved(afterSnap, pageCache)
+                        loginAuthTracker.onSnapshotObserved(afterSnap)
                         verification = verifier.verify(actionToRun, finalResult, beforeSnap, afterSnap)
 
                         val canRetrySame = !verification.passed &&
@@ -976,7 +1371,10 @@ class AgentTaskRunner(private val appContext: Context) {
                                 de.baumann.browser.ai.model.FailureCause.OVERLAY_NOT_DISMISSED,
                                 de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE,
                                 de.baumann.browser.ai.model.FailureCause.VALIDATION_ERROR,
-                                de.baumann.browser.ai.model.FailureCause.POLICY_REJECTED
+                                de.baumann.browser.ai.model.FailureCause.POLICY_REJECTED,
+                                de.baumann.browser.ai.model.FailureCause.WRONG_TARGET_OR_COORDS,
+                                de.baumann.browser.ai.model.FailureCause.CROSS_ORIGIN_IFRAME,
+                                de.baumann.browser.ai.model.FailureCause.TARGET_IS_CONTAINER
                             ) &&
                             attempt < task.maxRetriesPerStep &&
                             !pausedFlag
@@ -1033,11 +1431,54 @@ class AgentTaskRunner(private val appContext: Context) {
                         recoveryEngine.addTrace(line)
                         log(if (verification.passed) "INFO" else "WARN", "Recovery", line)
                     }
+                    lastFailureCauseForOcr = if (verification.passed) {
+                        de.baumann.browser.ai.model.FailureCause.NONE
+                    } else {
+                        recovery.failureCause
+                    }
                     if (!verification.passed) {
                         nudgeWarning = recovery.guidance.ifBlank { null }
                         if (recovery.autoRecoveryAction != null && pendingAutoRecovery == null) {
                             pendingAutoRecovery = recovery.autoRecoveryAction
                         }
+                    }
+
+                    // Immediate scroll-strategy ladder: never retry an identical zero-delta scroll.
+                    var scrollExhaustedPauseMessage: String? = null
+                    if (actionToRun is AgentAction.Browser && actionToRun.operation == de.baumann.browser.ai.BrowserOperation.SCROLL) {
+                        val sTarget = (actionToRun.arguments["heading"] ?: actionToRun.arguments["targetText"]).orEmpty()
+                        val sDir = actionToRun.arguments["direction"]?.lowercase().orEmpty().ifBlank { "down" }
+                        val sStatus = (finalResult as? ActionResult.Success)?.data?.get("scrollStatus").orEmpty()
+                        if (verification.passed) {
+                            taskPlanner.clearScrollStrategiesFor(sTarget, sDir)
+                            nativeScrollExhaustedForRouting = false
+                            if (taskPlanner.allObjectivesCompleted() && nudgeWarning == null) {
+                                nudgeWarning = taskPlanner.nextActionGuidance(afterSnap, pageCache)
+                            }
+                        } else if (sStatus != de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND.name &&
+                            sStatus != de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED.name
+                        ) {
+                            taskPlanner.recordFailedScrollStrategy(sTarget, actionToRun.arguments["strategy"], sDir)
+                            val switchAction = taskPlanner.buildScrollRecoveryAction(actionToRun, pageCache, afterSnap)
+                            if (switchAction != null) {
+                                val nextStrat = switchAction.arguments["strategy"].orEmpty()
+                                pendingAutoRecovery = switchAction
+                                nudgeWarning = "Scroll made no progress; switching immediately to strategy='$nextStrat'."
+                                log("INFO", "ScrollPlanner", "Switching scroll strategy immediately to '$nextStrat' for target='${sTarget.ifBlank { sDir }}'")
+                            } else if (config.isRemotePlaywrightConfigured && config.remotePlaywrightAutoEscalate && !nativeScrollExhaustedForRouting) {
+                                nativeScrollExhaustedForRouting = true
+                                val remoteScrollArgs = actionToRun.arguments.toMutableMap().apply { put("surface", "remote_playwright") }
+                                pendingAutoRecovery = AgentAction.Browser(de.baumann.browser.ai.BrowserOperation.SCROLL, remoteScrollArgs)
+                                nudgeWarning = "Native scroll strategies exhausted; escalating scroll to secondary remote Playwright."
+                                log("INFO", "Surface", "Native scroll exhausted; escalating to optional remote Playwright")
+                            } else {
+                                nativeScrollExhaustedForRouting = true
+                                scrollExhaustedPauseMessage = "Stopped recovery cleanly: all distinct scroll strategies exhausted for '${sTarget.ifBlank { sDir }}' with no viewport change."
+                                log("WARN", "ScrollPlanner", scrollExhaustedPauseMessage)
+                            }
+                        }
+                    } else if (verification.passed && taskPlanner.allObjectivesCompleted() && nudgeWarning == null) {
+                        nudgeWarning = taskPlanner.nextActionGuidance(afterSnap, pageCache)
                     }
 
                     // Detect undismissible full-screen blocking iframe/overlay during multi-site research
@@ -1067,6 +1508,42 @@ class AgentTaskRunner(private val appContext: Context) {
                         is ActionResult.Rejected -> "Rejected: ${finalResult.reason}"
                         ActionResult.NeedsShizukuPermission -> "Needs Shizuku permission"
                         ActionResult.NeedsUserConfirmation -> "Needs user confirmation"
+                        is ActionResult.NeedsVaultCredentials -> "Needs vault credentials for ${finalResult.host}"
+                    }
+
+                    val resultIsSensitive = finalResult is ActionResult.Success &&
+                        finalResult.data["sensitive"] == "true"
+                    if (actionToRun is AgentAction.Browser && verification.passed) {
+                        when (actionToRun.operation) {
+                            de.baumann.browser.ai.BrowserOperation.FILL_FIELD -> {
+                                val lbl = (finalResult as? ActionResult.Success)?.data?.get("label")
+                                    ?: actionToRun.arguments["label"].orEmpty()
+                                val submitted = (finalResult as? ActionResult.Success)?.data?.get("submitted") == "true"
+                                loginAuthTracker.onFieldFilled(lbl, resultIsSensitive, submitted)
+                            }
+                            de.baumann.browser.ai.BrowserOperation.FILL_VAULT_CREDENTIAL -> {
+                                val vField = (finalResult as? ActionResult.Success)?.data?.get("vaultField")
+                                    ?: actionToRun.arguments["field"].orEmpty()
+                                val submitted = (finalResult as? ActionResult.Success)?.data?.get("submitted") == "true"
+                                loginAuthTracker.onFieldFilled(
+                                    fieldLabel = if (vField == "password") "password" else "email",
+                                    isSensitive = vField == "password",
+                                    submitted = submitted
+                                )
+                            }
+                            de.baumann.browser.ai.BrowserOperation.DISMISS_OVERLAY ->
+                                loginAuthTracker.onOverlayDismissAttempted()
+                            de.baumann.browser.ai.BrowserOperation.CLICK_ELEMENT,
+                            de.baumann.browser.ai.BrowserOperation.CLICK_AT -> {
+                                val lbl = (actionToRun.arguments["text"] ?: actionToRun.arguments["label"]).orEmpty()
+                                if (Regex("""\b(log\s*in|sign\s*in|continue|submit)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lbl) &&
+                                    loginAuthTracker.interfaceState == InterfaceState.LOGIN_FORM
+                                ) {
+                                    loginAuthTracker.onLoginSubmitClicked()
+                                }
+                            }
+                            else -> Unit
+                        }
                     }
 
                     val step = AgentStep(
@@ -1080,12 +1557,13 @@ class AgentTaskRunner(private val appContext: Context) {
                             when (actionToRun) {
                                 is AgentAction.Browser -> actionToRun.arguments
                                 is AgentAction.Device -> actionToRun.arguments
-                            }
+                            },
+                            sensitiveFromResult = resultIsSensitive
                         ),
-                        thought = stepThought,
-                        resultSummary = resultSummary,
+                        thought = de.baumann.browser.ai.security.CredentialRedactor.maskSecrets(stepThought, activeSessionSecrets),
+                        resultSummary = de.baumann.browser.ai.security.CredentialRedactor.maskSecrets(resultSummary, activeSessionSecrets),
                         verificationStatus = verification.status,
-                        verificationDetail = verification.actual,
+                        verificationDetail = de.baumann.browser.ai.security.CredentialRedactor.maskSecrets(verification.actual, activeSessionSecrets),
                         durationMs = durationMs,
                         retryAttempt = attempt
                     )
@@ -1118,10 +1596,12 @@ class AgentTaskRunner(private val appContext: Context) {
                         "#${step.index} ${step.actionName} -> $resultSummary [${verification.status}]"
                     )
 
-                    if (recovery.shouldPauseAsBlocked && !shouldAutoSkipBlockedSource && !pausedFlag) {
+                    if ((recovery.shouldPauseAsBlocked && !shouldAutoSkipBlockedSource || scrollExhaustedPauseMessage != null) && !pausedFlag) {
+                        val pauseErr = scrollExhaustedPauseMessage
+                            ?: recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." }
                         val blocked = task.copy(
                             status = TaskStatus.PAUSED,
-                            lastError = recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." },
+                            lastError = pauseErr,
                             updatedAt = System.currentTimeMillis()
                         )
                         updateTask(blocked)
@@ -1234,8 +1714,102 @@ class AgentTaskRunner(private val appContext: Context) {
     private fun getShizukuStatusLabel(): String = runCatching { shizukuConnection.statusLabel() }.getOrDefault("Unavailable")
     private fun shizukuConnectionUid(): Int = runCatching { shizukuConnection.uid() }.getOrDefault(-1)
 
+    private fun recordActionIntoPageCache(
+        action: AgentAction,
+        result: ActionResult,
+        snapshot: DomSnapshot
+    ) {
+        if (action !is AgentAction.Browser || result !is ActionResult.Success) return
+        val data = result.data
+        when (action.operation) {
+            de.baumann.browser.ai.BrowserOperation.FIND_HEADING -> {
+                val heading = data["heading"] ?: action.arguments["heading"].orEmpty()
+                if (heading.isNotBlank()) {
+                    pageCache.recordTarget(
+                        text = heading,
+                        tag = data["level"]?.let { "h$it" } ?: "h2",
+                        level = data["level"]?.toIntOrNull() ?: 0,
+                        selector = data["selector"].orEmpty(),
+                        docTop = data["docTop"]?.toFloatOrNull() ?: 0f,
+                        left = data["left"]?.toFloatOrNull() ?: 0f,
+                        top = data["top"]?.toFloatOrNull() ?: 0f,
+                        right = data["right"]?.toFloatOrNull() ?: 0f,
+                        bottom = data["bottom"]?.toFloatOrNull() ?: 0f,
+                        inViewport = data["inViewport"] == "true",
+                        occluded = false,
+                        scrollY = data["scrollY"]?.toIntOrNull() ?: snapshot.scrollY,
+                        verifiedBy = "DOM"
+                    )
+                }
+            }
+            de.baumann.browser.ai.BrowserOperation.SCROLL -> {
+                val targetText = data["targetText"] ?: action.arguments["heading"] ?: action.arguments["targetText"].orEmpty()
+                val sStatus = data["scrollStatus"].orEmpty()
+                if (targetText.isNotBlank() && sStatus != de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND.name) {
+                    val isVis = sStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE.name ||
+                        data["alreadyVisible"] == "true"
+                    val isOcc = sStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED.name
+                    pageCache.recordTarget(
+                        text = targetText,
+                        tag = data["tag"]?.ifBlank { "h2" } ?: "h2",
+                        docTop = data["docTop"]?.toFloatOrNull() ?: 0f,
+                        left = data["left"]?.toFloatOrNull() ?: 0f,
+                        top = data["top"]?.toFloatOrNull() ?: 0f,
+                        right = data["right"]?.toFloatOrNull() ?: 0f,
+                        bottom = data["bottom"]?.toFloatOrNull() ?: 0f,
+                        inViewport = isVis,
+                        occluded = isOcc,
+                        scrollY = data["afterScrollY"]?.toIntOrNull() ?: snapshot.scrollY,
+                        verifiedBy = "DOM"
+                    )
+                }
+            }
+            de.baumann.browser.ai.BrowserOperation.OCR_SCREEN -> {
+                pageCache.recordOcr(snapshot, snapshot.ocrRegions, result.summary)
+            }
+            de.baumann.browser.ai.BrowserOperation.READ_PAGE -> {
+                pageCache.recordReadPage(snapshot, result.summary)
+            }
+            de.baumann.browser.ai.BrowserOperation.CAPTURE_SCREENSHOT -> {
+                pageCache.recordScreenshot(snapshot, result.summary)
+            }
+            de.baumann.browser.ai.BrowserOperation.EXTRACT_CONTENT,
+            de.baumann.browser.ai.BrowserOperation.EXTRACT_SECTION,
+            de.baumann.browser.ai.BrowserOperation.EXTRACT_PAGE_CONTENT,
+            de.baumann.browser.ai.BrowserOperation.EXTRACT_ELEMENT,
+            de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT -> {
+                val cleanExcerpt = de.baumann.browser.ai.browser.BrowserActionHelpers.sanitizeExtractedText(
+                    data["excerpt"].orEmpty()
+                )
+                if (cleanExcerpt.isNotBlank()) {
+                    val sectionLabel = data["targetHeading"]?.takeIf { it.isNotBlank() }
+                        ?: data["sectionHeading"]?.takeIf { it.isNotBlank() }
+                        ?: action.arguments["heading"]?.takeIf { it.isNotBlank() }
+                        ?: action.arguments["query"]?.takeIf { it.isNotBlank() }
+                        ?: "page"
+                    val rangeLabel = if (data["startOffset"] != null && data["endOffset"] != null) {
+                        " (${data["startOffset"]}..${data["endOffset"]}/${data["totalChars"] ?: cleanExcerpt.length})"
+                    } else ""
+                    lastExtractedContext = "[${action.operation.name} '$sectionLabel'$rangeLabel]\n${cleanExcerpt.take(1500)}"
+                }
+                pageCache.recordExtraction(
+                    url = snapshot.url,
+                    operation = action.operation,
+                    arguments = action.arguments,
+                    excerpt = cleanExcerpt,
+                    summary = result.summary,
+                    sectionHeading = data["sectionHeading"].orEmpty(),
+                    selector = data["selector"].orEmpty(),
+                    docHeight = snapshot.docHeight
+                )
+            }
+            else -> Unit
+        }
+    }
+
     private fun log(level: String, tag: String, message: String) {
-        val entry = LogEntry(level = level, tag = tag, message = message)
+        val safeMsg = de.baumann.browser.ai.security.CredentialRedactor.maskSecrets(message, activeSessionSecrets)
+        val entry = LogEntry(level = level, tag = tag, message = safeMsg)
         _uiState.update { it.copy(logs = (it.logs + entry).takeLast(250)) }
     }
 
@@ -1272,6 +1846,8 @@ class AgentTaskRunner(private val appContext: Context) {
     internal fun isSevereScrollLoop(steps: List<AgentStep>): Boolean = isSevereScrollLoopCheck(steps)
 
     fun release() {
+        activeSessionSecrets = emptySet()
+        credentialVault.clearSessionEntries()
         cursorController?.hide(immediately = true)
         runCatching { shizukuConnection.unregister() }
         stopCurrentJobOnly()

@@ -49,6 +49,13 @@ class ResultVerifier {
                 confidence = 1.0f,
                 retryable = false
             )
+            is ActionResult.NeedsVaultCredentials -> return VerificationResult(
+                passed = false,
+                expected = "Domain-matched vault credentials",
+                actual = "Waiting for user to enter credentials for '${result.host}' in the Vault prompt",
+                confidence = 1.0f,
+                retryable = true
+            )
             is ActionResult.Success -> {
                 return when (action) {
                     is AgentAction.Browser -> verifyBrowser(action, result, before, after)
@@ -110,27 +117,69 @@ class ResultVerifier {
                 val elemDelta = after.elements.size != before.elements.size
                 val scrollChanged = after.scrollY != before.scrollY
                 val stateChangedFlags = after.elements.map { it.stateFlags } != before.elements.map { it.stateFlags }
+                val a11yChanged = after.accessibilityTargets.map { it.label } != before.accessibilityTargets.map { it.label }
                 val overlayChanged = after.overlays.size != before.overlays.size ||
                     after.overlayInfos.size != before.overlayInfos.size ||
                     after.overlayFingerprint != before.overlayFingerprint
                 val overlayRemoved = de.baumann.browser.ai.browser.BrowserStateSynchronizer.didOverlayDisappear(before, after)
+                val beforeOcrSet = before.ocrRegions.map { it.text.lowercase().trim() }.filter { it.isNotBlank() }.toSet()
+                val afterOcrSet = after.ocrRegions.map { it.text.lowercase().trim() }.filter { it.isNotBlank() }.toSet()
+                val newOcrLines = if (beforeOcrSet.isNotEmpty() && afterOcrSet.isNotEmpty()) {
+                    afterOcrSet - beforeOcrSet
+                } else {
+                    emptySet()
+                }
+                val ocrChanged = newOcrLines.isNotEmpty() ||
+                    (beforeOcrSet.isNotEmpty() && afterOcrSet.isNotEmpty() && (beforeOcrSet - afterOcrSet).size >= 2)
+
+                val tapX = result.data["tapX"]?.toFloatOrNull() ?: action.arguments["x"]?.toFloatOrNull()
+                val tapY = result.data["tapY"]?.toFloatOrNull() ?: action.arguments["y"]?.toFloatOrNull()
+                val visualDelta = de.baumann.browser.ai.vision.VisualDeltaVerifier.compare(
+                    before = before.visualSignature,
+                    after = after.visualSignature,
+                    targetX = tapX,
+                    targetY = tapY
+                )
+                val visualChanged = visualDelta?.significant == true
+                val isIframeContainer = result.data["isIframeContainer"] == "true" ||
+                    result.data["tag"].equals("iframe", ignoreCase = true)
+                val iframeAccessible = result.data["iframeAccessible"] != "false"
+                val iframeOrigin = result.data["iframeOrigin"].orEmpty()
+
                 val coveredBy = result.data["coveredBy"].orEmpty()
-                val anyChange = urlChanged || textChanged || elemDelta || scrollChanged || stateChangedFlags || overlayChanged
+                val anyChange = urlChanged || textChanged || elemDelta || scrollChanged ||
+                    stateChangedFlags || a11yChanged || overlayChanged || ocrChanged || visualChanged
                 if (anyChange) {
                     val evidence = buildList {
                         if (urlChanged) add("URL changed")
                         if (overlayRemoved) add("overlay removed")
                         else if (overlayChanged) add("overlays ${before.overlayInfos.size.coerceAtLeast(before.overlays.size)}->${after.overlayInfos.size.coerceAtLeast(after.overlays.size)}")
                         if (stateChangedFlags && !elemDelta) add("control state changed")
+                        if (a11yChanged) add("accessibility state updated")
                         if (elemDelta) add("elements ${before.elements.size}->${after.elements.size}")
                         if (scrollChanged) add("scrollY ${before.scrollY}->${after.scrollY}")
                         if (textChanged && !urlChanged) add("DOM text updated")
+                        if (ocrChanged) {
+                            val sample = newOcrLines.take(3).joinToString(", ") { it.take(24) }
+                            add(if (sample.isNotBlank()) "OCR updated (+$sample)" else "OCR layout changed")
+                        }
+                        if (visualChanged) {
+                            val scope = if (visualDelta.localSignificant) "local visual change" else "visual change"
+                            add("$scope (${visualDelta.summary()})")
+                        }
                     }.joinToString(", ")
+                    val strongEvidence = urlChanged || overlayRemoved || textChanged || elemDelta || stateChangedFlags || a11yChanged
+                    val conf = when {
+                        strongEvidence -> 0.92f
+                        ocrChanged -> 0.84f
+                        visualChanged -> 0.72f
+                        else -> 0.78f
+                    }
                     VerificationResult(
                         passed = true,
                         expected = "UI state responds to click",
                         actual = evidence,
-                        confidence = 0.92f,
+                        confidence = conf,
                         stateChanged = true,
                         overlayRemoved = overlayRemoved
                     )
@@ -138,28 +187,42 @@ class ResultVerifier {
                     val cause = when {
                         coveredBy.isNotBlank() || after.blockingOverlays.isNotEmpty() ->
                             de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
+                        isIframeContainer && !iframeAccessible ->
+                            de.baumann.browser.ai.model.FailureCause.CROSS_ORIGIN_IFRAME
+                        isIframeContainer ->
+                            de.baumann.browser.ai.model.FailureCause.TARGET_IS_CONTAINER
                         action.operation == BrowserOperation.CLICK_AT ->
                             de.baumann.browser.ai.model.FailureCause.WRONG_TARGET_OR_COORDS
                         else ->
                             de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE
                     }
-                    val detail = if (coveredBy.isNotBlank()) {
-                        "Click blocked by '$coveredBy' with no DOM change"
-                    } else {
-                        "No DOM/viewport change observed after click"
+                    val detail = when {
+                        coveredBy.isNotBlank() ->
+                            "Click blocked by '$coveredBy' with no DOM change"
+                        isIframeContainer && !iframeAccessible ->
+                            "Touch landed on cross-origin iframe container (${iframeOrigin.ifBlank { "isolated" }}) with NO DOM, OCR, or visual change — do NOT retry same coordinates"
+                        isIframeContainer ->
+                            "Touch targeted iframe container rather than an inner control with no state change"
+                        action.operation == BrowserOperation.CLICK_AT -> {
+                            val visNote = visualDelta?.let { " (visual ${it.summary()})" }.orEmpty()
+                            "Tap dispatched, but NO DOM, OCR, or visual change observed$visNote — do NOT repeat these coordinates"
+                        }
+                        else ->
+                            "No DOM/viewport/OCR/visual change observed after click"
                     }
                     VerificationResult(
                         passed = false,
                         expected = "UI state responds to click",
                         actual = detail,
-                        confidence = 0.78f,
+                        confidence = 0.85f,
                         retryable = false,
                         failureCause = cause,
                         stateChanged = false
                     )
                 }
             }
-            BrowserOperation.FILL_FIELD -> {
+            BrowserOperation.FILL_FIELD,
+            BrowserOperation.FILL_VAULT_CREDENTIAL -> {
                 val matched = result.data["valueMatched"] == "true"
                 val truncated = result.data["truncated"] == "true"
                 val isSensitive = result.data["sensitive"] == "true"
@@ -427,6 +490,7 @@ class ResultVerifier {
                 val scrollStatus = runCatching {
                     de.baumann.browser.ai.model.ScrollVerificationStatus.valueOf(scrollStatusStr)
                 }.getOrNull()
+                val alreadyVisible = result.data["alreadyVisible"] == "true"
                 val scrolledToTarget = result.data["scrolledToTarget"] == "true"
                 val targetVisible = result.data["targetVisible"] == "true" ||
                     scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
@@ -436,25 +500,42 @@ class ResultVerifier {
                     (after.docHeight > before.docHeight + 40) ||
                     (after.maxScrollY > before.maxScrollY + 40)
                 val requestedTarget = !action.arguments["targetText"].isNullOrBlank() || !action.arguments["heading"].isNullOrBlank()
+                val stuck = de.baumann.browser.ai.browser.BrowserActionHelpers.isScrollStuck(
+                    direction = dir,
+                    beforePos = beforePos,
+                    afterPos = afterPos,
+                    maxPos = maxPos,
+                    alreadyVisible = alreadyVisible,
+                    contentExpanded = contentExpanded
+                )
                 val moved = when {
-                    scrolledToTarget -> true
+                    alreadyVisible -> true
                     contentExpanded -> true
+                    stuck -> false
+                    dir == "top" -> afterPos <= 24 || afterPos < beforePos
                     dir in setOf("down", "bottom", "right") -> afterPos > beforePos || beforePos >= maxPos
-                    dir in setOf("up", "top", "left") -> afterPos < beforePos || beforePos <= 0
+                    dir in setOf("up", "left") -> afterPos < beforePos || beforePos <= 0
                     else -> afterPos != beforePos
                 }
                 val passed = when {
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED -> false
+                    alreadyVisible && requestedTarget && !occluded -> true
                     scrollStatus != null && requestedTarget ->
                         scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
-                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED -> false
                     requestedTarget && result.data.containsKey("targetVisible") -> targetVisible
+                    dir == "top" && !requestedTarget -> afterPos <= 24 || (beforePos <= 12 && afterPos <= 12)
+                    stuck -> false
                     else -> moved
                 }
                 val axisLabel = result.data["axis"]?.uppercase() ?: "Y"
+                val stratTag = result.data["strategyUsed"]?.takeIf { it.isNotBlank() }?.let { " via=$it" }.orEmpty()
                 val extra = buildString {
+                    if (alreadyVisible) append(" [ALREADY_VISIBLE — no scroll needed]")
                     if (contentExpanded) append(" [lazy-loaded]")
-                    if (scrollStatus != null) append(" [$scrollStatus]")
-                    else if (scrolledToTarget) append(if (targetVisible) " [target visible]" else if (occluded) " [target occluded]" else " [target outside viewport]")
+                    if (stuck && !requestedTarget) append(" [NO_PROGRESS]")
+                    if (scrollStatus != null && !alreadyVisible) append(" [$scrollStatus]")
+                    else if (scrolledToTarget && !alreadyVisible) append(if (targetVisible) " [target visible]" else if (occluded) " [target occluded]" else " [target outside viewport]")
+                    append(stratTag)
                 }
                 val failureCause = when {
                     passed -> de.baumann.browser.ai.model.FailureCause.NONE
@@ -473,10 +554,10 @@ class ResultVerifier {
                     passed = passed,
                     expected = if (requestedTarget) "Locate and reveal target section" else "Scroll $dir",
                     actual = "scroll$axisLabel $beforePos -> $afterPos (max=$maxPos)$extra",
-                    confidence = if (passed) 0.92f else 0.82f,
-                    retryable = !passed && scrollStatus != de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND && !occluded,
+                    confidence = if (passed) 0.92f else 0.88f,
+                    retryable = false,
                     failureCause = failureCause,
-                    stateChanged = afterPos != beforePos || contentExpanded,
+                    stateChanged = (!alreadyVisible && afterPos != beforePos) || contentExpanded,
                     contentExpanded = contentExpanded,
                     targetVisible = targetVisible
                 )

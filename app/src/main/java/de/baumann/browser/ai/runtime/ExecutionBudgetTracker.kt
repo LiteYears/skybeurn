@@ -18,7 +18,8 @@ class ExecutionBudgetTracker(
         REPEATED_EXTRACTION,
         CONSECUTIVE_FAILED_NAVIGATIONS,
         UNPRODUCTIVE_WAITING,
-        TOTAL_BROWSER_OPERATIONS
+        TOTAL_BROWSER_OPERATIONS,
+        VERIFICATION_RESERVE
     }
 
     data class BudgetCheckResult(
@@ -82,6 +83,23 @@ class ExecutionBudgetTracker(
                 message = msg,
                 shouldPauseTask = true
             )
+        }
+
+        if (config.maxTotalBrowserOperations > 0 &&
+            config.reservedVerificationOperations > 0 &&
+            isExploratoryReadOp(action.operation)
+        ) {
+            val remaining = config.maxTotalBrowserOperations - totalBrowserOps
+            if (remaining <= config.reservedVerificationOperations) {
+                val msg = "Verification reserve active ($remaining/${config.maxTotalBrowserOperations} ops left, reserved=${config.reservedVerificationOperations}). Skip exploratory `${action.operation.name.lowercase()}` and complete final verification or call `complete_task`."
+                recordViolation(msg)
+                return BudgetCheckResult(
+                    allowed = false,
+                    violatedLimit = BudgetLimitType.VERIFICATION_RESERVE,
+                    message = msg,
+                    shouldPauseTask = false
+                )
+            }
         }
 
         val sig = RecoveryEngine.signatureOf(action).key
@@ -206,7 +224,8 @@ class ExecutionBudgetTracker(
 
     fun formatSummary(): String = buildString {
         val totalPart = if (config.maxTotalBrowserOperations > 0) {
-            "$totalBrowserOps/${config.maxTotalBrowserOperations}"
+            val remaining = (config.maxTotalBrowserOperations - totalBrowserOps).coerceAtLeast(0)
+            "$totalBrowserOps/${config.maxTotalBrowserOperations} (left=$remaining, reserve=${config.reservedVerificationOperations})"
         } else {
             "$totalBrowserOps/unlimited"
         }
@@ -241,5 +260,13 @@ class ExecutionBudgetTracker(
         BrowserOperation.EXTRACT_ELEMENT,
         BrowserOperation.FIND_IN_DOCUMENT,
         BrowserOperation.FIND_HEADING
+    )
+
+    private fun isExploratoryReadOp(op: BrowserOperation): Boolean = op in setOf(
+        BrowserOperation.OCR_SCREEN,
+        BrowserOperation.READ_PAGE,
+        BrowserOperation.CAPTURE_SCREENSHOT,
+        BrowserOperation.FIND_HEADING,
+        BrowserOperation.LIST_TABS
     )
 }

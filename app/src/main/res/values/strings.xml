@@ -240,8 +240,9 @@
     <string name="sky_agent_open">Open SkyBrowser AI Agent</string>
     <string name="sky_agent_tab_chat">Chat</string>
     <string name="sky_agent_tab_steps">Activity</string>
+    <string name="sky_agent_tab_vault">Vault</string>
     <string name="sky_agent_tab_logs">Logs</string>
-    <string name="sky_agent_input_hint">Ask SkyBrowser to browse, automate, or inspect…</string>
+    <string name="sky_agent_input_hint">Ask SkyBrowser to browse, log in, or automate…</string>
     <string name="sky_agent_send">Send</string>
     <string name="sky_agent_pause">Pause</string>
     <string name="sky_agent_resume">Resume</string>
@@ -255,4 +256,25 @@
     <string name="sky_agent_shizuku_status">Shizuku</string>
     <string name="sky_agent_notif_channel">SkyBrowser Agent Tasks</string>
     <string name="sky_agent_notif_channel_desc">Live progress and controls for background AI agent tasks</string>
+
+    <!-- Credential Vault -->
+    <string name="sky_vault_title">Credential Vault</string>
+    <string name="sky_vault_prompt_title">Sign-in Credentials Needed</string>
+    <string name="sky_vault_security_banner">Encrypted on device with Android Keystore. Passwords are only autofilled on matching HTTPS sites and are never sent to the AI or logs.</string>
+    <string name="sky_vault_dialog_privacy_note">Credentials are encrypted locally on this device and restricted to the website domain below. The AI only sees the domain and a masked username.</string>
+    <string name="sky_vault_add_account">Add Account</string>
+    <string name="sky_vault_add_current_site">Add for %1$s</string>
+    <string name="sky_vault_domain_hint">Website domain (e.g. github.com)</string>
+    <string name="sky_vault_label_hint">Account label (optional)</string>
+    <string name="sky_vault_username_hint">Username or email</string>
+    <string name="sky_vault_password_hint">Password</string>
+    <string name="sky_vault_password_keep_hint">New password (leave blank to keep saved)</string>
+    <string name="sky_vault_save_encrypted">Save encrypted on device</string>
+    <string name="sky_vault_save_continue">Fill &amp; Continue</string>
+    <string name="sky_vault_use_once">Use Once &amp; Continue</string>
+    <string name="sky_vault_edit">Edit account</string>
+    <string name="sky_vault_delete">Delete account</string>
+    <string name="sky_vault_empty_title">No saved accounts yet</string>
+    <string name="sky_vault_empty_body">Save logins for any website here — GitHub, email, shopping, or trading sites. The agent fills them securely without seeing your password.</string>
+    <string name="sky_vault_chip">Vault</string>
 </resources>

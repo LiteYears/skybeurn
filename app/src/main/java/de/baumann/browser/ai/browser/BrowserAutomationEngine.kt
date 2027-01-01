@@ -42,7 +42,8 @@ class BrowserAutomationEngine(
     private val typingSpeedProvider: () -> TypingSpeed = { TypingSpeed.NATURAL },
     private val onStateInvalidated: (de.baumann.browser.ai.model.InvalidationReason) -> Unit = {},
     private val navigationTracker: TabNavigationTracker = TabNavigationTracker(),
-    private val researchOrchestrator: de.baumann.browser.ai.research.ResearchOrchestrator? = null
+    private val researchOrchestrator: de.baumann.browser.ai.research.ResearchOrchestrator? = null,
+    private val credentialVault: de.baumann.browser.ai.security.CredentialVault? = null
 ) : BrowserActionExecutor {
 
     override suspend fun execute(action: AgentAction.Browser): ActionResult {
@@ -71,6 +72,14 @@ class BrowserAutomationEngine(
                 clearFirst = action.arguments["clearFirst"]?.toBooleanStrictOrNull() ?: true,
                 cursor = cursor
             )
+            BrowserOperation.FILL_VAULT_CREDENTIAL -> fillVaultCredential(
+                field = action.arguments["field"].orEmpty(),
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                selector = action.arguments["selector"],
+                labelMatch = action.arguments["label"],
+                submit = action.arguments["submit"]?.toBooleanStrictOrNull() ?: false,
+                cursor = cursor
+            )
             BrowserOperation.SELECT_OPTION -> selectOption(
                 elementId = action.arguments["elementId"]?.toIntOrNull(),
                 selector = action.arguments["selector"],
@@ -90,6 +99,7 @@ class BrowserAutomationEngine(
                 amount = action.arguments["amount"] ?: "medium",
                 targetText = action.arguments["targetText"],
                 heading = action.arguments["heading"],
+                strategy = action.arguments["strategy"],
                 cursor = cursor
             )
             BrowserOperation.DISMISS_OVERLAY -> dismissOverlay(
@@ -160,6 +170,7 @@ class BrowserAutomationEngine(
             BrowserOperation.CLICK_ELEMENT,
             BrowserOperation.CLICK_AT,
             BrowserOperation.FILL_FIELD,
+            BrowserOperation.FILL_VAULT_CREDENTIAL,
             BrowserOperation.SELECT_OPTION,
             BrowserOperation.PRESS_ENTER,
             BrowserOperation.PRESS_KEY,
@@ -174,7 +185,7 @@ class BrowserAutomationEngine(
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.SCROLL)
             BrowserOperation.CLICK_ELEMENT, BrowserOperation.CLICK_AT ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.CLICK)
-            BrowserOperation.FILL_FIELD, BrowserOperation.SELECT_OPTION ->
+            BrowserOperation.FILL_FIELD, BrowserOperation.FILL_VAULT_CREDENTIAL, BrowserOperation.SELECT_OPTION ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.INPUT)
             BrowserOperation.PRESS_ENTER, BrowserOperation.PRESS_KEY ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.KEY_PRESS)
@@ -378,42 +389,194 @@ class BrowserAutomationEngine(
         val cx = normX.coerceIn(0f, 1f)
         val cy = normY.coerceIn(0f, 1f)
         val displayLabel = label.ifBlank { "(${"%.2f".format(cx)}, ${"%.2f".format(cy)})" }
+
+        // Gather live viewport calibration metrics before dispatching touch.
+        val metricsJson = evalJson(
+            webView,
+            """
+(function() {
+  var vv = window.visualViewport;
+  return JSON.stringify({
+    vw: window.innerWidth || 1,
+    vh: window.innerHeight || 1,
+    dpr: window.devicePixelRatio || 1,
+    vvOffX: vv ? (vv.offsetLeft || 0) : 0,
+    vvOffY: vv ? (vv.offsetTop || 0) : 0,
+    vvScale: vv ? (vv.scale || 1) : 1
+  });
+})();
+"""
+        )
+        val webViewDims = withContext(Dispatchers.Main.immediate) {
+            webView.width to webView.height
+        }
+        val calibration = de.baumann.browser.ai.model.CoordinateCalibration(
+            cssViewportWidth = (metricsJson?.optDouble("vw", 1.0) ?: 1.0).toFloat().coerceAtLeast(1f),
+            cssViewportHeight = (metricsJson?.optDouble("vh", 1.0) ?: 1.0).toFloat().coerceAtLeast(1f),
+            devicePixelRatio = (metricsJson?.optDouble("dpr", 1.0) ?: 1.0).toFloat().coerceAtLeast(0.5f),
+            visualViewportOffsetX = (metricsJson?.optDouble("vvOffX", 0.0) ?: 0.0).toFloat(),
+            visualViewportOffsetY = (metricsJson?.optDouble("vvOffY", 0.0) ?: 0.0).toFloat(),
+            visualViewportScale = (metricsJson?.optDouble("vvScale", 1.0) ?: 1.0).toFloat().coerceAtLeast(0.1f),
+            webViewWidthPx = webViewDims.first,
+            webViewHeightPx = webViewDims.second
+        )
+        val (px, py) = calibration.normalizedToWebViewPx(cx, cy)
+        val (cssX, cssY) = calibration.normalizedToCssViewportPx(cx, cy)
+
+        // Hit-test target element & iframe accessibility metadata BEFORE touching.
+        val probeScript = """
+(function() {
+  var el = document.elementFromPoint(${cssX}, ${cssY});
+  if (!el) return JSON.stringify({ hit: '', tag: '', isIframe: false });
+  var tag = (el.tagName || '').toLowerCase();
+  var isIframe = (tag === 'iframe');
+  var iframeAccessible = true;
+  var iframeOrigin = '';
+  var iframeTitle = '';
+  if (isIframe) {
+    iframeTitle = (el.getAttribute('title') || el.getAttribute('name') || '').slice(0, 60);
+    var src = el.getAttribute('src') || '';
+    try {
+      if (src) iframeOrigin = new URL(src, location.href).origin;
+    } catch (_) {}
+    try {
+      var doc = el.contentDocument || (el.contentWindow && el.contentWindow.document);
+      iframeAccessible = !!(doc && doc.documentElement);
+    } catch (_) {
+      iframeAccessible = false;
+    }
+    if (el.hasAttribute('sandbox') && (el.getAttribute('sandbox') || '').indexOf('allow-same-origin') === -1) {
+      iframeAccessible = false;
+    }
+  }
+  var lbl = (el.getAttribute('aria-label') || el.innerText || el.value || el.title || el.tagName || '')
+    .replace(/\s+/g, ' ').trim().slice(0, 50);
+  return JSON.stringify({
+    hit: lbl,
+    tag: tag,
+    isIframe: isIframe,
+    iframeAccessible: iframeAccessible,
+    iframeOrigin: iframeOrigin,
+    iframeTitle: iframeTitle
+  });
+})();
+"""
+        val probed = evalJson(webView, probeScript)
+        val hitTag = probed?.optString("tag").orEmpty().lowercase()
+        val isIframeContainer = probed?.optBoolean("isIframe", false) == true || hitTag == "iframe"
+        val iframeAccessible = probed?.optBoolean("iframeAccessible", true) ?: true
+        val iframeOrigin = probed?.optString("iframeOrigin").orEmpty()
+        val iframeTitle = probed?.optString("iframeTitle").orEmpty()
+
         cursor?.tapAtNormalized(cx, cy, label = "Tap ${displayLabel.take(18)}")
 
         withContext(Dispatchers.Main.immediate) {
-            val px = cx * webView.width.toFloat()
-            val py = cy * webView.height.toFloat()
+            webView.requestFocus()
             val downTime = SystemClock.uptimeMillis()
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0).apply {
                 source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             }
-            val up = MotionEvent.obtain(downTime, downTime + 38L, MotionEvent.ACTION_UP, px, py, 0).apply {
+            val move = MotionEvent.obtain(downTime, downTime + 24L, MotionEvent.ACTION_MOVE, px, py, 0).apply {
+                source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            }
+            val up = MotionEvent.obtain(downTime, downTime + 64L, MotionEvent.ACTION_UP, px, py, 0).apply {
                 source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             }
             webView.dispatchTouchEvent(down)
+            webView.dispatchTouchEvent(move)
             webView.dispatchTouchEvent(up)
             down.recycle()
+            move.recycle()
             up.recycle()
         }
 
-        val probeScript = """
-(function() {
-  var vw = window.innerWidth || 1;
-  var vh = window.innerHeight || 1;
-  var el = document.elementFromPoint(${cx} * vw, ${cy} * vh);
-  if (!el) return JSON.stringify({ hit: '' });
-  var lbl = (el.getAttribute('aria-label') || el.innerText || el.value || el.tagName || '').replace(/\s+/g, ' ').trim().slice(0, 50);
-  return JSON.stringify({ hit: lbl, tag: (el.tagName || '').toLowerCase() });
-})();
-"""
-        val probed = evalJson(webView, probeScript)
-        delay(160L)
+        delay(220L)
         waitForPageSettle(webView, maxWaitMs = 2000L)
         val hitLabel = probed?.optString("hit").orEmpty().ifBlank { displayLabel }
+        val summary = when {
+            isIframeContainer && !iframeAccessible ->
+                "Dispatched calibrated touch into cross-origin iframe (${iframeOrigin.ifBlank { iframeTitle.ifBlank { "isolated" } }}) at (${"%.2f".format(cx)}, ${"%.2f".format(cy)}) — awaiting state verification"
+            isIframeContainer ->
+                "Dispatched calibrated touch on iframe container '${iframeTitle.ifBlank { hitLabel }}' at (${"%.2f".format(cx)}, ${"%.2f".format(cy)}) — awaiting state verification"
+            else ->
+                "Dispatched calibrated touch on '$hitLabel' at (${"%.2f".format(cx)}, ${"%.2f".format(cy)})"
+        }
         return ActionResult.Success(
-            summary = "Tapped '$hitLabel' at (${"%.2f".format(cx)}, ${"%.2f".format(cy)})",
-            data = mapOf("x" to cx.toString(), "y" to cy.toString(), "hit" to hitLabel)
+            summary = summary,
+            data = mapOf(
+                "x" to cx.toString(),
+                "y" to cy.toString(),
+                "tapX" to cx.toString(),
+                "tapY" to cy.toString(),
+                "calibratedPx" to "%.1f".format(px),
+                "calibratedPy" to "%.1f".format(py),
+                "hit" to hitLabel,
+                "tag" to hitTag,
+                "isIframeContainer" to isIframeContainer.toString(),
+                "iframeAccessible" to iframeAccessible.toString(),
+                "iframeOrigin" to iframeOrigin,
+                "iframeTitle" to iframeTitle
+            )
         )
+    }
+
+    private suspend fun fillVaultCredential(
+        field: String,
+        elementId: Int?,
+        selector: String?,
+        labelMatch: String?,
+        submit: Boolean,
+        cursor: CursorController?
+    ): ActionResult {
+        val vault = credentialVault
+            ?: return ActionResult.Failed("Credential Vault is not initialized.")
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val activeUrl = withContext(Dispatchers.Main) { webView.url.orEmpty() }
+        val resolution = vault.resolveSecret(activeUrl, field)
+        return when (resolution) {
+            is de.baumann.browser.ai.security.VaultSecretResolution.Missing ->
+                ActionResult.NeedsVaultCredentials(
+                    host = resolution.host,
+                    field = resolution.field,
+                    reason = resolution.reason
+                )
+            is de.baumann.browser.ai.security.VaultSecretResolution.Blocked ->
+                ActionResult.Rejected(resolution.reason)
+            is de.baumann.browser.ai.security.VaultSecretResolution.Found -> {
+                val fallbackLabel = labelMatch?.takeIf { it.isNotBlank() }
+                    ?: if (resolution.isPassword) "password" else "email"
+                val fillResult = fillField(
+                    elementId = elementId,
+                    selector = selector,
+                    labelMatch = fallbackLabel,
+                    text = resolution.value,
+                    submit = submit,
+                    clearFirst = true,
+                    cursor = cursor,
+                    forceSensitive = resolution.isPassword
+                )
+                if (fillResult is ActionResult.Success) {
+                    val maskedLabel = if (resolution.isPassword) "vault password ••••••" else "vault username (${resolution.summary.maskedUsername})"
+                    val fieldName = fillResult.data["label"].orEmpty().ifBlank { fallbackLabel }
+                    val extra = buildString {
+                        if (fillResult.data["submitted"] == "true") append(" & submitted")
+                        if (fillResult.data["submitBlocked"] == "true") append(" [submit blocked]")
+                        val err = fillResult.data["validationError"].orEmpty()
+                        if (err.isNotBlank()) append(" [validation: $err]")
+                    }
+                    fillResult.copy(
+                        summary = "Filled $maskedLabel into '$fieldName' (${resolution.summary.domain})$extra",
+                        data = fillResult.data + mapOf(
+                            "vaultDomain" to resolution.summary.domain,
+                            "vaultField" to (if (resolution.isPassword) "password" else "username")
+                        )
+                    )
+                } else {
+                    fillResult
+                }
+            }
+        }
     }
 
     private suspend fun fillField(
@@ -423,7 +586,8 @@ class BrowserAutomationEngine(
         text: String,
         submit: Boolean,
         clearFirst: Boolean,
-        cursor: CursorController?
+        cursor: CursorController?,
+        forceSensitive: Boolean = false
     ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
@@ -464,7 +628,7 @@ class BrowserAutomationEngine(
             return ActionResult.Failed(focused?.optString("reason") ?: "Input field not found")
         }
 
-        val isSensitive = focused.optBoolean("sensitive", false)
+        val isSensitive = forceSensitive || focused.optBoolean("sensitive", false)
         val fieldLabel = focused.optString("label", "field")
         val (nx, ny, bounds) = computeNormalizedCoords(webView, focused)
         val bubbleLabel = if (isSensitive) "Typing secret…" else "Typing into ${fieldLabel.take(16)}"
@@ -833,11 +997,13 @@ class BrowserAutomationEngine(
         amount: String,
         targetText: String?,
         heading: String? = null,
+        strategy: String? = null,
         cursor: CursorController?
     ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
         val dir = direction.lowercase()
+        val requestedStrategy = strategy?.lowercase().orEmpty().ifBlank { if (dir == "top") "top" else "element" }
         val factor = when (amount.lowercase()) {
             "small" -> 0.35
             "large" -> 0.90
@@ -929,9 +1095,90 @@ class BrowserAutomationEngine(
 
   if (!targetEl) return JSON.stringify({ ok: false });
   var beforeY = Math.round(window.scrollY || 0);
-  targetEl.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+  var vw0 = window.innerWidth || 1;
+  var vh0 = window.innerHeight || 1;
+  var docH0 = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+  var r0 = targetEl.getBoundingClientRect();
+  var docTop0 = Math.round(r0.top + beforeY);
+  var intW0 = Math.max(0, Math.min(vw0, r0.right) - Math.max(0, r0.left));
+  var intH0 = Math.max(0, Math.min(vh0, r0.bottom) - Math.max(0, r0.top));
+  var inVp0 = intW0 > 0 && intH0 > 0;
+  var vpRatio0 = Math.round(((intW0 * intH0) / Math.max(1, r0.width * r0.height)) * 100) / 100;
+  var occluded0 = false;
+  if (inVp0 && document.elementFromPoint) {
+    var cx0 = Math.max(1, Math.min(vw0 - 1, (Math.max(0, r0.left) + Math.min(vw0, r0.right)) / 2));
+    var cy0 = Math.max(1, Math.min(vh0 - 1, (Math.max(0, r0.top) + Math.min(vh0, r0.bottom)) / 2));
+    var hit0 = document.elementFromPoint(cx0, cy0);
+    if (hit0 && hit0 !== targetEl && !targetEl.contains(hit0) && !hit0.contains(targetEl)) {
+      var st0 = window.getComputedStyle ? window.getComputedStyle(hit0) : null;
+      var isOv0 = !!(hit0.closest && hit0.closest('[role="dialog"], [aria-modal="true"], dialog[open], [data-sky-overlay-id], [class*="cookie" i], [class*="newsletter" i], [class*="paywall" i], [class*="modal" i]'));
+      var isFix0 = !!(st0 && (st0.position === 'fixed' || st0.position === 'sticky'));
+      if (st0 && st0.pointerEvents !== 'none' && st0.display !== 'none' && st0.visibility !== 'hidden' && (isOv0 || isFix0)) {
+        occluded0 = true;
+      }
+    }
+  }
   window.__skyScrollTarget = targetEl;
-  return JSON.stringify({ ok: true, found: foundText, tag: matchedTag, beforeY: beforeY });
+  // Inspect bounding rect FIRST: if target is already meaningfully visible and unoccluded, do NOT scroll again!
+  var alreadyComfortable = inVp0 && !occluded0 && vpRatio0 >= 0.7 && r0.top >= 0 && r0.bottom <= vh0;
+  if (alreadyComfortable) {
+    return JSON.stringify({
+      ok: true,
+      alreadyVisible: true,
+      strategyUsed: 'already_visible',
+      found: foundText,
+      tag: matchedTag,
+      beforeY: beforeY,
+      docTop: docTop0,
+      rectLeft: Math.round(r0.left),
+      rectTop: Math.round(r0.top),
+      rectRight: Math.round(r0.right),
+      rectBottom: Math.round(r0.bottom),
+      vpRatio: vpRatio0
+    });
+  }
+
+  var strat = ${JSONObject.quote(requestedStrategy)};
+  if (strat === 'container') {
+    var anc = targetEl.parentElement;
+    var scrolledAnc = false;
+    while (anc && anc !== document.body && anc !== document.documentElement) {
+      var ast = window.getComputedStyle ? window.getComputedStyle(anc) : null;
+      if (ast && (ast.overflowY === 'auto' || ast.overflowY === 'scroll' || ast.overflowY === 'overlay') && (anc.scrollHeight - anc.clientHeight > 16)) {
+        var ar = anc.getBoundingClientRect();
+        anc.scrollTop = Math.max(0, Math.round(anc.scrollTop + (r0.top - ar.top) - anc.clientHeight * 0.3));
+        scrolledAnc = true;
+        break;
+      }
+      anc = anc.parentElement;
+    }
+    if (!scrolledAnc) {
+      var se = document.scrollingElement || document.documentElement || document.body;
+      var destC = Math.max(0, Math.min(Math.max(0, docH0 - vh0), docTop0 - Math.round(vh0 * 0.28)));
+      if (se) se.scrollTop = destC;
+      window.scrollTo(window.scrollX || 0, destC);
+    }
+  } else if (strat === 'incremental') {
+    var stepPx = Math.round(vh0 * $factor);
+    var deltaInc = r0.top < 0 ? -stepPx : stepPx;
+    window.scrollTo(window.scrollX || 0, Math.max(0, Math.min(Math.max(0, docH0 - vh0), beforeY + deltaInc)));
+  } else {
+    // Precise scroll-to-element via computed document offset first, fallback scrollIntoView.
+    var destY = Math.max(0, Math.min(Math.max(0, docH0 - vh0), docTop0 - Math.round(vh0 * 0.28)));
+    window.scrollTo(window.scrollX || 0, destY);
+    if (Math.abs((window.scrollY || 0) - beforeY) < 4) {
+      targetEl.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+    }
+  }
+  return JSON.stringify({
+    ok: true,
+    alreadyVisible: false,
+    strategyUsed: strat,
+    found: foundText,
+    tag: matchedTag,
+    beforeY: beforeY,
+    docTop: docTop0
+  });
 })();
 """
             val found = evalJson(webView, findAndScroll)
@@ -965,8 +1212,12 @@ class BrowserAutomationEngine(
                 )
             }
 
-            cursor?.playScroll(dir)
-            delay(180L)
+            val alreadyVisible = found.optBoolean("alreadyVisible", false)
+            val usedStrategy = found.optString("strategyUsed", requestedStrategy)
+            if (!alreadyVisible) {
+                cursor?.playScroll(dir)
+                delay(180L)
+            }
             // Separate visibility verification measuring target rect, viewport intersection, and overlay intersection.
             val verifyJs = """
 (function() {
@@ -1043,27 +1294,46 @@ class BrowserAutomationEngine(
                 occluded = occluded
             )
             val curUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
-            navigationTracker.recordScroll(activeTabIndex(), curUrl, beforeY, afterY)
+            if (!alreadyVisible && afterY != beforeY) {
+                navigationTracker.recordScroll(activeTabIndex(), curUrl, beforeY, afterY)
+            }
             val foundTxt = found.optString("found", sectionQuery)
-            val rectDesc = "${vRes?.optInt("rectLeft", 0)},${vRes?.optInt("rectTop", 0)},${vRes?.optInt("rectRight", 0)},${vRes?.optInt("rectBottom", 0)}"
-            val statusDetail = when (scrollStatus) {
-                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE -> "visible (vp=${(vpRatio * 100).toInt()}%)"
-                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED -> "occluded by ${occludedBy.ifBlank { "overlay" }}"
-                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OUTSIDE_VIEWPORT -> "outside viewport"
-                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND -> "not found in DOM"
-                de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED -> "scroll execution failed"
+            val rectL = vRes?.optInt("rectLeft", found.optInt("rectLeft", 0)) ?: 0
+            val rectT = vRes?.optInt("rectTop", found.optInt("rectTop", 0)) ?: 0
+            val rectR = vRes?.optInt("rectRight", found.optInt("rectRight", 0)) ?: 0
+            val rectB = vRes?.optInt("rectBottom", found.optInt("rectBottom", 0)) ?: 0
+            val docTop = found.optInt("docTop", rectT + afterY)
+            val rectDesc = "$rectL,$rectT,$rectR,$rectB"
+            val statusDetail = when {
+                alreadyVisible && scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE ->
+                    "already visible (vp=${(vpRatio * 100).toInt()}%, no scroll needed)"
+                scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE ->
+                    "visible (vp=${(vpRatio * 100).toInt()}%, y=$beforeY->$afterY via $usedStrategy)"
+                scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED ->
+                    "occluded by ${occludedBy.ifBlank { "overlay" }}"
+                scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OUTSIDE_VIEWPORT ->
+                    "outside viewport (y=$beforeY->$afterY via $usedStrategy)"
+                scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND -> "not found in DOM"
+                else -> "scroll execution failed"
             }
             return ActionResult.Success(
-                summary = "Scrolled to '$foundTxt' ($statusDetail)",
+                summary = if (alreadyVisible) "Target '$foundTxt' $statusDetail" else "Scrolled to '$foundTxt' ($statusDetail)",
                 data = mapOf(
                     "direction" to dir,
                     "scrollStatus" to scrollStatus.name,
-                    "scrolledToTarget" to targetExists.toString(),
+                    "strategyUsed" to usedStrategy,
+                    "alreadyVisible" to alreadyVisible.toString(),
+                    "scrolledToTarget" to (!alreadyVisible && targetExists).toString(),
                     "targetExists" to targetExists.toString(),
                     "targetVisible" to (scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE).toString(),
                     "viewportIntersection" to inVp.toString(),
                     "viewportRatio" to vpRatio.toString(),
                     "targetRect" to rectDesc,
+                    "docTop" to docTop.toString(),
+                    "rectLeft" to rectL.toString(),
+                    "rectTop" to rectT.toString(),
+                    "rectRight" to rectR.toString(),
+                    "rectBottom" to rectB.toString(),
                     "occluded" to occluded.toString(),
                     "occludedBy" to occludedBy,
                     "beforeY" to beforeY.toString(),
@@ -1071,7 +1341,8 @@ class BrowserAutomationEngine(
                     "beforePos" to beforeY.toString(),
                     "afterPos" to afterY.toString(),
                     "maxPos" to maxY.toString(),
-                    "matchedTag" to found.optString("tag")
+                    "matchedTag" to found.optString("tag"),
+                    "targetText" to foundTxt
                 )
             )
         }
@@ -1152,6 +1423,19 @@ class BrowserAutomationEngine(
 
   if (Math.abs(delta) < 2) {
     window.__skyScrollDone = true;
+  } else if (dir === 'top' || ${JSONObject.quote(requestedStrategy)} === 'container') {
+    // Immediate multi-method scroll for reliable scroll-to-top and container fallback.
+    if (isWin) {
+      window.scrollTo(window.scrollX || 0, dest);
+      var se = document.scrollingElement || document.documentElement;
+      if (se) se.scrollTop = dest;
+      if (document.documentElement) document.documentElement.scrollTop = dest;
+      if (document.body) document.body.scrollTop = dest;
+    } else {
+      if (isHoriz) target.scrollLeft = dest;
+      else target.scrollTop = dest;
+    }
+    window.__skyScrollDone = true;
   } else {
     function step(now) {
       var p = Math.min(1, (now - startTime) / durationMs);
@@ -1213,19 +1497,28 @@ class BrowserAutomationEngine(
         if (!horizontal && label == "window") {
             navigationTracker.recordScroll(activeTabIndex(), curUrl, before, after)
         }
-        val scrollStatus = if (afterRes == null) {
+        val scrollStuck = BrowserActionHelpers.isScrollStuck(
+            direction = dir,
+            beforePos = before,
+            afterPos = after,
+            maxPos = afterMax,
+            contentExpanded = contentExpanded
+        )
+        val scrollStatus = if (afterRes == null || scrollStuck) {
             de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED
         } else {
             de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
         }
         val where = if (label == "window") "" else " [$label]"
         val lazySuffix = if (contentExpanded) " [lazy-loaded: docH $beforeDocH->$afterDocH]" else ""
+        val stuckSuffix = if (scrollStuck) " [NO_PROGRESS]" else ""
         return ActionResult.Success(
-            summary = "Scrolled $dir$where (${axis}: $before -> $after / $afterMax)$lazySuffix",
+            summary = "Scrolled $dir$where (${axis}: $before -> $after / $afterMax)$lazySuffix$stuckSuffix",
             data = mapOf(
                 "direction" to dir,
                 "axis" to axis,
                 "container" to label,
+                "strategyUsed" to requestedStrategy,
                 "scrollStatus" to scrollStatus.name,
                 "beforePos" to before.toString(),
                 "afterPos" to after.toString(),
@@ -1443,7 +1736,7 @@ class BrowserAutomationEngine(
   var maxLen = $safeMaxChars;
   function isNoise(el) {
     if (!el || !el.closest) return false;
-    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, svg, template, .ambox, .hatnote, [role="note"], .mw-editsection, .noprint, .navbox, nav, footer');
   }
   function selectorFor(el) {
     if (!el || !el.tagName) return '';
@@ -1534,8 +1827,8 @@ class BrowserAutomationEngine(
         val res = evalJson(webView, script)
         val ok = res?.optBoolean("ok", false) == true
         val matchCount = res?.optInt("matchCount", 0) ?: 0
-        val excerpt = res?.optString("excerpt", "").orEmpty()
-        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
+        val excerpt = de.baumann.browser.ai.browser.BrowserActionHelpers.sanitizeExtractedText(res?.optString("excerpt", "").orEmpty())
+        val charCount = excerpt.length
         val topSelector = res?.optString("topSelector", "").orEmpty()
         val sectionHeading = res?.optString("sectionHeading", "").orEmpty()
         val sectionSelector = res?.optString("sectionSelector", "").orEmpty()
@@ -1622,9 +1915,10 @@ class BrowserAutomationEngine(
   var r = best.getBoundingClientRect();
   var vw = window.innerWidth || 1;
   var vh = window.innerHeight || 1;
-  var inVp = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+  var inVp = r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
   var m = /^H([1-6])$/i.exec(best.tagName || '');
   var level = m ? parseInt(m[1], 10) : 2;
+  var sy = Math.round(window.scrollY || 0);
   return JSON.stringify({
     ok: true,
     foundTarget: true,
@@ -1632,7 +1926,12 @@ class BrowserAutomationEngine(
     level: level,
     targetHeading: (best.innerText || best.textContent || '').replace(/\s+/g, ' ').trim(),
     selector: selectorFor(best),
+    left: Math.round(r.left),
     top: Math.round(r.top),
+    right: Math.round(r.right),
+    bottom: Math.round(r.bottom),
+    docTop: Math.round(r.top + sy),
+    scrollY: sy,
     inViewport: inVp
   });
 })();
@@ -1644,17 +1943,27 @@ class BrowserAutomationEngine(
         val targetHeading = res.optString("targetHeading", clean)
         val level = res.optInt("level", 2)
         val selector = res.optString("selector", "")
+        val left = res.optInt("left", 0)
         val top = res.optInt("top", 0)
+        val right = res.optInt("right", 0)
+        val bottom = res.optInt("bottom", 0)
+        val docTop = res.optInt("docTop", top)
+        val scrollY = res.optInt("scrollY", 0)
         val inViewport = res.optBoolean("inViewport", false)
         return ActionResult.Success(
-            summary = "Located H$level heading '$targetHeading' (top=$top, inViewport=$inViewport)",
+            summary = "Located H$level heading '$targetHeading' (docTop=$docTop, vpTop=$top, inViewport=$inViewport)",
             data = mapOf(
                 "scope" to "heading",
                 "foundTarget" to "true",
                 "targetHeading" to targetHeading,
                 "level" to level.toString(),
                 "selector" to selector,
+                "left" to left.toString(),
                 "top" to top.toString(),
+                "right" to right.toString(),
+                "bottom" to bottom.toString(),
+                "docTop" to docTop.toString(),
+                "scrollY" to scrollY.toString(),
                 "inViewport" to inViewport.toString()
             )
         )
@@ -1686,7 +1995,38 @@ class BrowserAutomationEngine(
   var maxLen = $safeMax;
   function isOverlayNoise(el) {
     if (!el || !el.closest) return false;
-    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, svg, template, nav, footer');
+  }
+  function isBannerOrTemplateNoise(el) {
+    if (!el || !el.tagName) return true;
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'style' || tag === 'script' || tag === 'noscript' || tag === 'svg' || tag === 'template' || tag === 'figure' || tag === 'link' || tag === 'meta') return true;
+    if (el.getAttribute && el.getAttribute('role') === 'note') return true;
+    var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+    if (/(?:^|\s)(ambox|hatnote|shortdescription|mw-editsection|mw-empty-elt|noprint|navbox|metadata|thumb|infobox|sidebar|sistersitebox|portal|catlinks|reflist|mw-references-wrap|dablink)(?:\s|$)/.test(cls)) return true;
+    return false;
+  }
+  function cleanTextOf(el) {
+    if (!el) return '';
+    try {
+      var clone = el.cloneNode(true);
+      if (clone.querySelectorAll) {
+        var drop = clone.querySelectorAll('style, script, noscript, svg, template, .mw-editsection, .ambox, .hatnote, [role="note"], .noprint, .navbox, .metadata, .shortdescription');
+        for (var di = 0; di < drop.length; di++) {
+          if (drop[di].parentNode) drop[di].parentNode.removeChild(drop[di]);
+        }
+      }
+      var raw = (clone.innerText || clone.textContent || '');
+      // Strip any leaked CSS blocks such as ".mw-parser-output .ambox{...}"
+      raw = raw.replace(/\.[a-zA-Z0-9_-]+(?:\s+[.#]?[a-zA-Z0-9_-]+)*\s*\{[^}]*\}/g, ' ');
+      raw = raw.replace(/@media[^{]*\{[^}]*\{[^}]*\}[^}]*\}/g, ' ');
+      return raw.replace(/\s+/g, ' ').trim();
+    } catch (_) {
+      return (el.innerText || el.textContent || '')
+        .replace(/\.[a-zA-Z0-9_-]+(?:\s+[.#]?[a-zA-Z0-9_-]+)*\s*\{[^}]*\}/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
   }
   function selectorFor(el) {
     if (!el || !el.tagName) return '';
@@ -1732,7 +2072,7 @@ class BrowserAutomationEngine(
   for (var hi = 0; hi < headings.length; hi++) {
     var h = headings[hi];
     if (isOverlayNoise(h)) continue;
-    var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+    var ht = cleanTextOf(h);
     var hl = ht.toLowerCase();
     if (!hl || hl.indexOf(q) < 0) continue;
     var score = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
@@ -1748,35 +2088,64 @@ class BrowserAutomationEngine(
   }
 
   var targetLevel = headingLevel(target) || 2;
-  var targetTitle = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
+  var targetTitle = cleanTextOf(target);
   var targetSel = selectorFor(target);
   dedupPush(chunks, seen, targetTitle);
 
+  // Climb past Wikipedia Vector 2022 .mw-heading wrapper so siblings are actual section body nodes.
   var cursorNode = target;
+  if (cursorNode.parentElement && typeof cursorNode.parentElement.className === 'string' &&
+      cursorNode.parentElement.className.indexOf('mw-heading') >= 0) {
+    cursorNode = cursorNode.parentElement;
+  }
+
   var climbed = 0;
-  var collectedFromSibs = 0;
+  var collectedParagraphs = 0;
+  var collectedChars = 0;
   while (cursorNode && climbed < 3) {
     var sib = cursorNode.nextElementSibling;
     var sibSteps = 0;
     var hitBoundary = false;
-    while (sib && sibSteps < 24) {
+    while (sib && sibSteps < 40) {
       var lvl = headingLevel(sib);
       if (lvl > 0 && lvl <= targetLevel) { hitBoundary = true; break; }
+      var sibCls = typeof sib.className === 'string' ? sib.className : '';
+      if (sibCls.indexOf('mw-heading') >= 0) {
+        var wrappedH = sib.querySelector && sib.querySelector('h1, h2, h3, h4, h5, h6');
+        var wlvl = wrappedH ? headingLevel(wrappedH) : 0;
+        if (wlvl > 0 && wlvl <= targetLevel) { hitBoundary = true; break; }
+        if (wlvl > targetLevel) {
+          var subTitle = cleanTextOf(wrappedH);
+          if (subTitle) dedupPush(chunks, seen, subTitle);
+        }
+        sib = sib.nextElementSibling;
+        sibSteps++;
+        continue;
+      }
       var innerH = sib.querySelector && sib.querySelector('h1, h2, h3, h4, h5, h6');
-      if (innerH && !isOverlayNoise(innerH)) {
+      if (innerH && !isOverlayNoise(innerH) && !isBannerOrTemplateNoise(sib)) {
         var ilvl = headingLevel(innerH);
-        if (ilvl > 0 && ilvl <= targetLevel && collectedFromSibs > 0) { hitBoundary = true; break; }
+        if (ilvl > 0 && ilvl <= targetLevel && collectedParagraphs > 0) { hitBoundary = true; break; }
       }
-      if (!isOverlayNoise(sib)) {
-        var st = sib.innerText || sib.textContent || '';
-        var beforeLen = chunks.length;
-        dedupPush(chunks, seen, st);
-        if (chunks.length > beforeLen) collectedFromSibs++;
+      if (!isOverlayNoise(sib) && !isBannerOrTemplateNoise(sib)) {
+        var st = cleanTextOf(sib);
+        var sibTag = sib.tagName ? sib.tagName.toLowerCase() : '';
+        var isProse = sibTag === 'p' || sibTag === 'ul' || sibTag === 'ol' || sibTag === 'blockquote' || sibTag === 'div' || sibTag === 'section';
+        if (isProse && st.length >= 20) {
+          var beforeLen = chunks.length;
+          dedupPush(chunks, seen, st);
+          if (chunks.length > beforeLen) {
+            collectedParagraphs++;
+            collectedChars += st.length;
+          }
+        }
       }
+      if (collectedParagraphs >= 4 && collectedChars >= 600) break;
+      if (collectedChars >= maxLen + reqOffset) break;
       sib = sib.nextElementSibling;
       sibSteps++;
     }
-    if (hitBoundary || collectedFromSibs >= 2) break;
+    if (hitBoundary || collectedParagraphs >= 4 || collectedChars >= maxLen + reqOffset) break;
     cursorNode = cursorNode.parentElement;
     if (!cursorNode || cursorNode === document.body || cursorNode === root) break;
     climbed++;
@@ -1809,11 +2178,11 @@ class BrowserAutomationEngine(
         val foundTarget = res?.optBoolean("foundTarget", false) == true
         val targetHeading = res?.optString("targetHeading", cleanQuery).orEmpty()
         val selector = res?.optString("selector", "").orEmpty()
-        val excerpt = res?.optString("excerpt", "").orEmpty()
-        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
-        val totalChars = res?.optInt("totalChars", charCount) ?: charCount
+        val excerpt = de.baumann.browser.ai.browser.BrowserActionHelpers.sanitizeExtractedText(res?.optString("excerpt", "").orEmpty())
+        val charCount = excerpt.length
+        val totalChars = res?.optInt("totalChars", charCount)?.coerceAtLeast(charCount) ?: charCount
         val startOffset = res?.optInt("startOffset", safeOffset) ?: safeOffset
-        val endOffset = res?.optInt("endOffset", startOffset + charCount) ?: (startOffset + charCount)
+        val endOffset = startOffset + charCount
         val truncated = res?.optBoolean("truncated", endOffset < totalChars) == true
 
         if (!ok || !foundTarget) {
@@ -1932,7 +2301,7 @@ class BrowserAutomationEngine(
   var maxLen = $safeMax;
   function isOverlayNoise(el) {
     if (!el || !el.closest) return false;
-    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, svg, template, .ambox, .hatnote, [role="note"], .mw-editsection, .noprint, .navbox, nav, footer');
   }
   function selectorFor(el) {
     if (!el || !el.tagName) return '';
@@ -1980,15 +2349,26 @@ class BrowserAutomationEngine(
 """
         val res = evalJson(webView, script)
         val ok = res?.optBoolean("ok", false) == true
-        val excerpt = res?.optString("excerpt", "").orEmpty()
-        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
-        val totalChars = res?.optInt("totalChars", charCount) ?: charCount
+        val excerpt = de.baumann.browser.ai.browser.BrowserActionHelpers.sanitizeExtractedText(res?.optString("excerpt", "").orEmpty())
+        val charCount = excerpt.length
+        val totalChars = res?.optInt("totalChars", charCount)?.coerceAtLeast(charCount) ?: charCount
         val startOffset = res?.optInt("startOffset", safeOffset) ?: safeOffset
-        val endOffset = res?.optInt("endOffset", startOffset + charCount) ?: (startOffset + charCount)
+        val endOffset = startOffset + charCount
         val truncated = res?.optBoolean("truncated", endOffset < totalChars) == true
         val selector = res?.optString("selector", "").orEmpty()
         if (!ok || excerpt.isBlank()) {
-            return ActionResult.Failed(res?.optString("reason").takeUnless { it.isNullOrBlank() } ?: "No extractable article content found in DOM")
+            val rawReason = res?.optString("reason").takeUnless { it.isNullOrBlank() } ?: "No extractable article content found in DOM"
+            if (rawReason == "EMPTY_PAGE") {
+                val iframeCheck = evalJson(
+                    webView,
+                    "(function(){var fs=document.querySelectorAll('iframe');var xo=0;for(var i=0;i<fs.length;i++){try{if(!fs[i].contentDocument||!fs[i].contentDocument.body)xo++;}catch(_){xo++;}}return JSON.stringify({total:fs.length,xo:xo});})();"
+                )
+                val xoCount = iframeCheck?.optInt("xo", 0) ?: 0
+                if (xoCount > 0) {
+                    return ActionResult.Failed("EMPTY_PAGE: Cross-origin iframe detected ($xoCount isolated). Parent-page JS cannot read embedded content — use OCR/Accessibility instead of repeating extract_page_content.")
+                }
+            }
+            return ActionResult.Failed(rawReason)
         }
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }

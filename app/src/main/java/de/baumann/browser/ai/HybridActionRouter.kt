@@ -1,17 +1,25 @@
 package de.baumann.browser.ai
 
+import de.baumann.browser.ai.browser.ExecutionSurface
+import de.baumann.browser.ai.browser.SurfaceSelection
 import de.baumann.browser.ai.shizuku.ShizukuConnection
 import java.net.URI
 
 /**
  * Routes each planned action to the narrowest execution surface.
- * Device actions require a live, user-authorized Shizuku Binder, an allow-listed
- * capability, validated arguments, and explicit local confirmation when marked consequential.
+ * Native Android WebView is always primary; an optional remote Playwright
+ * executor is used strictly as a secondary fallback for external frames and
+ * difficult sites. Device actions require a live, user-authorized Shizuku Binder.
  */
 class HybridActionRouter(
     private val shizuku: ShizukuConnection,
     private val browserExecutor: BrowserActionExecutor,
-    private val deviceExecutor: DeviceActionExecutor
+    private val deviceExecutor: DeviceActionExecutor,
+    private val remotePlaywrightExecutor: BrowserActionExecutor? = null,
+    private val surfaceSelector: (AgentAction.Browser) -> SurfaceSelection = {
+        SurfaceSelection(ExecutionSurface.NATIVE_WEBVIEW, "native_primary")
+    },
+    private val onSurfaceRouted: (AgentAction.Browser, SurfaceSelection) -> Unit = { _, _ -> }
 ) {
     suspend fun execute(
         action: AgentAction,
@@ -23,7 +31,18 @@ class HybridActionRouter(
                 if (validationError != null) {
                     ActionResult.Rejected(validationError)
                 } else {
-                    browserExecutor.execute(action)
+                    val selection = surfaceSelector(action)
+                    val useRemote = selection.surface == ExecutionSurface.REMOTE_PLAYWRIGHT &&
+                        remotePlaywrightExecutor != null &&
+                        action.operation != BrowserOperation.FILL_VAULT_CREDENTIAL
+                    if (useRemote) {
+                        onSurfaceRouted(action, selection)
+                        val remoteRes = remotePlaywrightExecutor!!.execute(action)
+                        // If the secondary endpoint is unreachable and this wasn't explicitly forced, report cleanly.
+                        remoteRes
+                    } else {
+                        browserExecutor.execute(action)
+                    }
                 }
             }
             is AgentAction.Device -> {
@@ -66,6 +85,7 @@ enum class BrowserOperation {
     CLICK_ELEMENT,
     CLICK_AT,
     FILL_FIELD,
+    FILL_VAULT_CREDENTIAL,
     SELECT_OPTION,
     PRESS_ENTER,
     PRESS_KEY,
@@ -110,6 +130,11 @@ sealed interface ActionResult {
     data class Rejected(val reason: String) : ActionResult
     data object NeedsShizukuPermission : ActionResult
     data object NeedsUserConfirmation : ActionResult
+    data class NeedsVaultCredentials(
+        val host: String,
+        val field: String,
+        val reason: String
+    ) : ActionResult
 }
 
 fun interface BrowserActionExecutor {
@@ -216,6 +241,13 @@ object ActionArgumentValidator {
                     "fill_field requires a valid elementId, CSS selector, or label"
                 } else if (!action.arguments.containsKey("text")) {
                     "fill_field requires a text argument"
+                } else null
+            }
+            BrowserOperation.FILL_VAULT_CREDENTIAL -> {
+                val rawField = action.arguments["field"]?.trim().orEmpty()
+                val normalized = de.baumann.browser.ai.security.CredentialVault.normalizeField(rawField)
+                if (normalized == null) {
+                    "fill_vault_credential requires field='username' or 'password'"
                 } else null
             }
             BrowserOperation.SELECT_OPTION -> {
@@ -408,11 +440,9 @@ object ActionArgumentValidator {
         return normalized
     }
 
-    fun redactSensitiveArgs(args: Map<String, String>): Map<String, String> {
-        val sensitiveKeys = setOf("password", "token", "secret", "api_key", "apikey", "otp", "card")
-        return args.mapValues { (k, v) ->
-            if (sensitiveKeys.any { k.lowercase().contains(it) }) "••••••"
-            else v
-        }
-    }
+    fun redactSensitiveArgs(
+        args: Map<String, String>,
+        sensitiveFromResult: Boolean = false
+    ): Map<String, String> =
+        de.baumann.browser.ai.security.CredentialRedactor.redactActionArgs(args, sensitiveFromResult)
 }

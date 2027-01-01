@@ -6,7 +6,7 @@
     android:layout_marginTop="4dp"
     android:layout_marginBottom="4dp"
     app:cardBackgroundColor="@color/skySurfaceElevated"
-    app:cardCornerRadius="12dp"
+    app:cardCornerRadius="14dp"
     app:cardElevation="0dp"
     app:strokeColor="@color/skyBorder"
     app:strokeWidth="1dp">
@@ -15,7 +15,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="12dp">
+        android:padding="13dp">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -27,23 +27,23 @@
                 android:id="@+id/step_index"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:textColor="@color/skyAccentDark"
-                android:paddingEnd="8dp" />
+                android:fontFamily="monospace"
+                android:paddingEnd="8dp"
+                android:textColor="@color/skyTextSecondary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/step_surface"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:background="@color/skyAccentSoft"
-                android:paddingStart="6dp"
-                android:paddingEnd="6dp"
+                android:paddingStart="7dp"
+                android:paddingEnd="7dp"
                 android:paddingTop="2dp"
                 android:paddingBottom="2dp"
+                android:textColor="@color/skyTextPrimary"
                 android:textSize="10sp"
-                android:textStyle="bold"
-                android:textColor="@color/skyAccentDark" />
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/step_action"
@@ -51,47 +51,55 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:ellipsize="end"
-                android:singleLine="true"
                 android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:singleLine="true"
+                android:textColor="@color/skyTextPrimary"
                 android:textSize="13sp"
-                android:textStyle="bold"
-                android:textColor="@color/skyTextPrimary" />
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/step_duration"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textSize="11sp"
-                android:textColor="@color/skyTextSecondary" />
+                android:fontFamily="monospace"
+                android:textColor="@color/skyTextMuted"
+                android:textSize="10sp" />
         </LinearLayout>
 
         <TextView
             android:id="@+id/step_args"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/bg_sky_input"
             android:fontFamily="monospace"
-            android:textSize="11sp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
             android:textColor="@color/skyTextSecondary"
+            android:textSize="11sp"
             android:visibility="gone" />
 
         <TextView
             android:id="@+id/step_result"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:textSize="12sp"
-            android:textColor="@color/skyTextPrimary" />
+            android:layout_marginTop="8dp"
+            android:lineSpacingExtra="2dp"
+            android:textColor="@color/skyTextPrimary"
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/step_verify"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
-            android:paddingTop="3dp"
-            android:paddingBottom="3dp"
+            android:layout_marginTop="8dp"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
             android:textSize="11sp"
             android:textStyle="bold" />
 

@@ -33,7 +33,11 @@ class AgentConfigStore(context: Context) {
                     prefs.getString(KEY_TYPING_SPEED, de.baumann.browser.ai.model.TypingSpeed.NATURAL.name)
                         ?: de.baumann.browser.ai.model.TypingSpeed.NATURAL.name
                 )
-            }.getOrDefault(de.baumann.browser.ai.model.TypingSpeed.NATURAL)
+            }.getOrDefault(de.baumann.browser.ai.model.TypingSpeed.NATURAL),
+            remotePlaywrightEnabled = prefs.getBoolean(KEY_PW_ENABLED, false),
+            remotePlaywrightEndpoint = prefs.getString(KEY_PW_ENDPOINT, "") ?: "",
+            remotePlaywrightApiKey = prefs.getString(KEY_PW_API_KEY, "") ?: "",
+            remotePlaywrightAutoEscalate = prefs.getBoolean(KEY_PW_AUTO_ESCALATE, true)
         )
     }
 
@@ -52,6 +56,10 @@ class AgentConfigStore(context: Context) {
             .putBoolean(KEY_SHOW_CURSOR, config.showLiveCursor)
             .putBoolean(KEY_AUTO_PEEK, config.autoPeekBrowser)
             .putString(KEY_TYPING_SPEED, config.typingSpeed.name)
+            .putBoolean(KEY_PW_ENABLED, config.remotePlaywrightEnabled)
+            .putString(KEY_PW_ENDPOINT, config.remotePlaywrightEndpoint.trim().trimEnd('/'))
+            .putString(KEY_PW_API_KEY, config.remotePlaywrightApiKey.trim())
+            .putBoolean(KEY_PW_AUTO_ESCALATE, config.remotePlaywrightAutoEscalate)
             .apply()
     }
 
@@ -70,5 +78,9 @@ class AgentConfigStore(context: Context) {
         private const val KEY_SHOW_CURSOR = "show_live_cursor"
         private const val KEY_AUTO_PEEK = "auto_peek_browser"
         private const val KEY_TYPING_SPEED = "typing_speed"
+        private const val KEY_PW_ENABLED = "remote_pw_enabled"
+        private const val KEY_PW_ENDPOINT = "remote_pw_endpoint"
+        private const val KEY_PW_API_KEY = "remote_pw_api_key"
+        private const val KEY_PW_AUTO_ESCALATE = "remote_pw_auto_escalate"
     }
 }

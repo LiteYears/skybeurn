@@ -41,6 +41,10 @@ object AgentSettingsDialog {
         val visionSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_vision)
         val cursorSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_cursor)
         val autoPeekSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_auto_peek)
+        val remotePwSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_remote_pw)
+        val remotePwAutoSwitch: MaterialSwitch = view.findViewById(R.id.settings_switch_remote_pw_auto)
+        val remotePwEndpointInput: TextInputEditText = view.findViewById(R.id.settings_remote_pw_endpoint)
+        val remotePwTokenInput: TextInputEditText = view.findViewById(R.id.settings_remote_pw_token)
         val testBtn: MaterialButton = view.findViewById(R.id.settings_btn_test)
         val testStatus: TextView = view.findViewById(R.id.settings_test_status)
         val shizukuInfo: TextView = view.findViewById(R.id.settings_shizuku_info)
@@ -77,6 +81,11 @@ object AgentSettingsDialog {
         visionSwitch.isChecked = current.enableVisionGrounding
         cursorSwitch.isChecked = current.showLiveCursor
         autoPeekSwitch.isChecked = current.autoPeekBrowser
+        remotePwSwitch.isChecked = current.remotePlaywrightEnabled
+        remotePwAutoSwitch.isChecked = current.remotePlaywrightAutoEscalate
+        remotePwEndpointInput.setText(current.remotePlaywrightEndpoint)
+        remotePwTokenInput.setText(current.remotePlaywrightApiKey)
+        ocrSwitch.text = "On-Device OCR Fallback (ML Kit)"
 
         val stateSnapshot = runner.uiState.value
         val uidText = if (stateSnapshot.shizukuUid >= 0) "UID ${stateSnapshot.shizukuUid}" else "No Binder"
@@ -112,7 +121,11 @@ object AgentSettingsDialog {
                 enableVisionGrounding = visionSwitch.isChecked,
                 showLiveCursor = cursorSwitch.isChecked,
                 autoPeekBrowser = autoPeekSwitch.isChecked,
-                typingSpeed = typingSpeeds.getOrElse(typingSpinner.selectedItemPosition) { TypingSpeed.NATURAL }
+                typingSpeed = typingSpeeds.getOrElse(typingSpinner.selectedItemPosition) { TypingSpeed.NATURAL },
+                remotePlaywrightEnabled = remotePwSwitch.isChecked,
+                remotePlaywrightEndpoint = remotePwEndpointInput.text?.toString()?.trim().orEmpty(),
+                remotePlaywrightApiKey = remotePwTokenInput.text?.toString()?.trim().orEmpty(),
+                remotePlaywrightAutoEscalate = remotePwAutoSwitch.isChecked
             )
         }
 

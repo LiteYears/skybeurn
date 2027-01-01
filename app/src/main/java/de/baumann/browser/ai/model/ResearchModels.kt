@@ -266,6 +266,7 @@ data class ExecutionBudgetConfig(
     val maxConsecutiveFailedNavigations: Int = 3,
     val maxUnproductiveWaits: Int = 2,
     val maxTotalBrowserOperations: Int = 60,
+    val reservedVerificationOperations: Int = 5,
     val minDistinctResearchSources: Int = 4
 )
 

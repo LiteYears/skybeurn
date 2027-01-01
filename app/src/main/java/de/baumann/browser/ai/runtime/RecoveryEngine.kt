@@ -7,6 +7,7 @@ import de.baumann.browser.ai.browser.BrowserStateSynchronizer
 import de.baumann.browser.ai.browser.OverlayController
 import de.baumann.browser.ai.model.DomSnapshot
 import de.baumann.browser.ai.model.EscalationStrategy
+import de.baumann.browser.ai.model.FailedCoordCluster
 import de.baumann.browser.ai.model.FailureCause
 import de.baumann.browser.ai.model.RecoveryState
 import de.baumann.browser.ai.model.StructuredTaskState
@@ -55,8 +56,15 @@ class RecoveryEngine(
     var state: RecoveryState = RecoveryState.NORMAL
         private set
 
+    /**
+     * When true, recovery decisions must NEVER suggest navigating away, opening
+     * new tabs, or jumping to fragment URLs. Preserves original task constraints.
+     */
+    var navigationProhibited: Boolean = false
+
     private var lastStateKey: String = ""
     private val failedActionsOnState = mutableSetOf<String>()
+    private val executedNoChangeActionsOnState = mutableMapOf<String, String>()
     private val testedStrategiesByOverlay = mutableMapOf<String, MutableSet<EscalationStrategy>>()
     private val testedStrategiesOnPage = mutableSetOf<EscalationStrategy>()
     private val completedSummaries = mutableListOf<String>()
@@ -75,12 +83,16 @@ class RecoveryEngine(
     private var consecutiveClickAtCount = 0
     private var consecutiveScrollFailCount = 0
     private val failedScrollTargetsOnState = mutableSetOf<String>()
+    private val failedCoordClusters = mutableListOf<FailedCoordCluster>()
 
     fun reset() {
         state = RecoveryState.NORMAL
+        navigationProhibited = false
         lastStateKey = ""
         failedActionsOnState.clear()
+        executedNoChangeActionsOnState.clear()
         failedScrollTargetsOnState.clear()
+        failedCoordClusters.clear()
         testedStrategiesByOverlay.clear()
         testedStrategiesOnPage.clear()
         completedSummaries.clear()
@@ -118,7 +130,9 @@ class RecoveryEngine(
         val nextKey = buildStateKey(snapshot)
         if (lastStateKey.isNotEmpty() && lastStateKey != nextKey) {
             failedActionsOnState.clear()
+            executedNoChangeActionsOnState.clear()
             failedScrollTargetsOnState.clear()
+            failedCoordClusters.clear()
             if (lastStateKey.substringBefore("|") != snapshot.url) {
                 lastExtractFingerprint = ""
                 repeatedExtractCount = 0
@@ -143,16 +157,60 @@ class RecoveryEngine(
         lastStateKey = nextKey
     }
 
+    data class DuplicateActionBlock(
+        val signatureKey: String,
+        val reason: String,
+        val wasFailure: Boolean
+    )
+
+    /**
+     * Blocks repeating ANY action when the page state fingerprint has not materially changed —
+     * whether the prior attempt failed OR succeeded with zero state change.
+     */
+    fun checkDuplicateActionOnUnchangedState(
+        action: AgentAction,
+        snapshot: DomSnapshot
+    ): DuplicateActionBlock? {
+        val key = buildStateKey(snapshot)
+        if (key != lastStateKey) return null
+        val sig = signatureOf(action)
+        if (sig.key in failedActionsOnState) {
+            return DuplicateActionBlock(
+                signatureKey = sig.key,
+                reason = "`${sig.actionName}` already failed on this exact unchanged page state.",
+                wasFailure = true
+            )
+        }
+        val priorNoChange = executedNoChangeActionsOnState[sig.key]
+        if (priorNoChange != null) {
+            return DuplicateActionBlock(
+                signatureKey = sig.key,
+                reason = "`${sig.actionName}` already ran on this exact unchanged page state ($priorNoChange) with zero DOM/viewport change.",
+                wasFailure = false
+            )
+        }
+        val coords = extractClickAtCoords(action)
+        if (coords != null && failedCoordClusters.any { it.contains(coords.first, coords.second) }) {
+            return DuplicateActionBlock(
+                signatureKey = sig.key,
+                reason = "Coordinates @(${"%.2f".format(coords.first)},${"%.2f".format(coords.second)}) already failed on this unchanged page state.",
+                wasFailure = true
+            )
+        }
+        return null
+    }
+
     /**
      * Returns true if [action] already failed on the exact current browser state
      * with no material state change since the failure.
      */
-    fun isDuplicateFailedAction(action: AgentAction, snapshot: DomSnapshot): Boolean {
-        val key = buildStateKey(snapshot)
-        if (key != lastStateKey) return false
-        val sig = signatureOf(action)
-        return sig.key in failedActionsOnState
-    }
+    fun isDuplicateFailedAction(action: AgentAction, snapshot: DomSnapshot): Boolean =
+        checkDuplicateActionOnUnchangedState(action, snapshot) != null
+
+    fun crossOriginFailureCount(): Int =
+        failedCoordClusters.count { it.isCrossOriginIframe }
+
+    fun failedClusters(): List<FailedCoordCluster> = failedCoordClusters.toList()
 
     fun testedStrategiesFor(snapshot: DomSnapshot): Set<EscalationStrategy> {
         val primary = overlayController.primaryBlockingOverlay(snapshot)
@@ -246,15 +304,21 @@ class RecoveryEngine(
                     failedActionsOnState.add(sig.key)
                     val dupTrace = "[VERIFY] ${action.operation.name} returned duplicate content on '$host' (${excerpt.length} chars, repeat #${repeatedExtractCount + 1})."
                     addTrace(dupTrace)
+                    val dupGuidance = if (navigationProhibited) {
+                        "STOP re-extracting '$host' — identical content already read (${excerpt.length} chars, repeat #${repeatedExtractCount + 1}). " +
+                            "Reuse the cached result and proceed directly to the next objective without navigating."
+                    } else {
+                        "STOP re-extracting '$host' — identical content already read (${excerpt.length} chars, repeat #${repeatedExtractCount + 1}). " +
+                            "Switch to an uninspected tab or open a NEW untouched domain from UNVISITED CANDIDATE URLs via `new_tab`."
+                    }
                     return RecoveryDecision(
                         nextState = RecoveryState.ESCALATING_STRATEGY,
                         failureCause = FailureCause.NO_DOM_CHANGE,
-                        recommendedStrategy = EscalationStrategy.ALTERNATIVE_SOURCE,
+                        recommendedStrategy = if (navigationProhibited) EscalationStrategy.DOM_OVERLAY_INSPECTION else EscalationStrategy.ALTERNATIVE_SOURCE,
                         shouldRefreshState = false,
                         shouldRetrySameAction = false,
                         shouldDeduplicate = true,
-                        guidance = "STOP re-extracting '$host' — identical content already read (${excerpt.length} chars, repeat #${repeatedExtractCount + 1}). " +
-                            "Switch to an uninspected tab or open a NEW untouched domain from UNVISITED CANDIDATE URLs via `new_tab`.",
+                        guidance = dupGuidance,
                         traceLines = listOf(dupTrace)
                     )
                 } else {
@@ -278,6 +342,9 @@ class RecoveryEngine(
             }
             if (stateChanged) {
                 onStateObserved(after)
+            } else if (action is AgentAction.Browser) {
+                // Record even passing zero-change actions so they are never repeated on unchanged state.
+                executedNoChangeActionsOnState[sig.key] = verification.actual.ifBlank { "no change" }.take(64)
             }
             return RecoveryDecision(
                 nextState = RecoveryState.NORMAL,
@@ -291,6 +358,9 @@ class RecoveryEngine(
         state = RecoveryState.DIAGNOSING
         val cause = classifyFailureCause(action, result, before, after, verification, stateChanged)
         failedActionsOnState.add(sig.key)
+        if (!stateChanged) {
+            executedNoChangeActionsOnState[sig.key] = cause.name
+        }
         failedSummaries.add("${sig.actionName}[${cause.name}]: ${verification.actual.take(80)}")
         while (failedSummaries.size > 15) failedSummaries.removeAt(0)
 
@@ -300,7 +370,33 @@ class RecoveryEngine(
         val traces = mutableListOf<String>()
         traces += "[VERIFY] ${sig.actionName} FAILED (${cause.name}): ${verification.actual.take(90)}"
 
-        // Never retry an identical failed click/Escape when state didn't change
+        // Record spatial failure clusters so near-identical failed tap coordinates are blocked.
+        val failedCoords = extractClickAtCoords(action)
+        if (failedCoords != null && cause in setOf(
+                FailureCause.CROSS_ORIGIN_IFRAME,
+                FailureCause.TARGET_IS_CONTAINER,
+                FailureCause.WRONG_TARGET_OR_COORDS,
+                FailureCause.NO_DOM_CHANGE
+            )
+        ) {
+            val data = if (result is ActionResult.Success) result.data else emptyMap()
+            val hitTag = data["tag"].orEmpty()
+            val isCrossOrigin = cause == FailureCause.CROSS_ORIGIN_IFRAME ||
+                (data["isIframeContainer"] == "true" && data["iframeAccessible"] == "false")
+            val frameAtTap = after.calibration.resolveDeepestIframeAt(failedCoords.first, failedCoords.second, after.iframes)
+                ?: before.calibration.resolveDeepestIframeAt(failedCoords.first, failedCoords.second, before.iframes)
+            recordFailedCoord(
+                x = failedCoords.first,
+                y = failedCoords.second,
+                reason = verification.actual.take(90),
+                hitTag = hitTag.ifBlank { if (isCrossOrigin) "iframe" else "" },
+                iframeId = frameAtTap?.id,
+                isCrossOrigin = isCrossOrigin || (frameAtTap != null && !frameAtTap.accessible)
+            )
+            traces += "[RECOVERY] Invalidated failed coord cluster @(${"%.2f".format(failedCoords.first)},${"%.2f".format(failedCoords.second)}) r=${"%.2f".format(FailedCoordCluster.DEFAULT_RADIUS)} (${if (isCrossOrigin) "cross-origin iframe" else cause.name})."
+        }
+
+        // Never retry an identical failed click/Escape/iframe tap when state didn't change
         val shouldRetrySame = verification.retryable &&
             stateChanged &&
             cause !in setOf(
@@ -308,7 +404,10 @@ class RecoveryEngine(
                 FailureCause.OVERLAY_NOT_DISMISSED,
                 FailureCause.VALIDATION_ERROR,
                 FailureCause.POLICY_REJECTED,
-                FailureCause.NO_DOM_CHANGE
+                FailureCause.NO_DOM_CHANGE,
+                FailureCause.CROSS_ORIGIN_IFRAME,
+                FailureCause.TARGET_IS_CONTAINER,
+                FailureCause.WRONG_TARGET_OR_COORDS
             )
 
         // Escalate strategy decisively
@@ -353,23 +452,94 @@ class RecoveryEngine(
             )
         }
 
+        // Short-circuit EMPTY_PAGE extraction loops when a cross-origin iframe owns the page.
+        if (action is AgentAction.Browser &&
+            action.operation == BrowserOperation.EXTRACT_PAGE_CONTENT &&
+            (before.hasInaccessibleIframe || after.hasInaccessibleIframe) &&
+            result is ActionResult.Failed &&
+            (result.reason.contains("EMPTY_PAGE", ignoreCase = true) || result.reason.contains("cross-origin", ignoreCase = true))
+        ) {
+            recordStrategyAttempt(after, EscalationStrategy.DIRECT_DOM_EXTRACTION)
+            val frameLabel = after.dominantInaccessibleIframe?.label ?: "cross-origin iframe"
+            return RecoveryDecision(
+                nextState = RecoveryState.ESCALATING_STRATEGY,
+                failureCause = FailureCause.CROSS_ORIGIN_IFRAME,
+                recommendedStrategy = if (after.accessibilityTargets.isNotEmpty()) EscalationStrategy.ACCESSIBLE_ROLE_LOOKUP else EscalationStrategy.VISUAL_TARGETING,
+                shouldRefreshState = false,
+                shouldRetrySameAction = false,
+                shouldDeduplicate = true,
+                guidance = "`extract_page_content` cannot read inside isolated $frameLabel (EMPTY_PAGE). Do NOT call `extract_page_content` again on this page — use existing OCR/Accessibility signals or pause via `ask_user` if direct interaction is blocked.",
+                traceLines = traces
+            )
+        }
+
+        // Handle cross-origin iframe and container hits decisively before generic coordinate fallback.
+        if (cause == FailureCause.CROSS_ORIGIN_IFRAME) {
+            val crossOriginClusters = failedCoordClusters.count { it.isCrossOriginIframe }
+            val hasA11y = after.accessibilityTargets.isNotEmpty()
+            val shouldPause = crossOriginClusters >= 3 && !hasA11y && !stateChanged
+            val frameInfo = failedCoords?.let {
+                after.calibration.resolveDeepestIframeAt(it.first, it.second, after.iframes)
+            } ?: after.dominantInaccessibleIframe
+            val frameLabel = frameInfo?.let { "${it.label} (${it.origin.ifBlank { "cross-origin" }})" } ?: "cross-origin iframe"
+            val guidance = when {
+                shouldPause ->
+                    "BLOCKED by isolated $frameLabel: $crossOriginClusters distinct tap regions failed with zero DOM, OCR, or visual state change. Stop retrying coordinates and pause via `ask_user`."
+                hasA11y ->
+                    "Touch landed inside isolated $frameLabel without verified state change. Do NOT retry failed coordinates — switch to an `[A11Y]` accessibility control or keyboard navigation (`press_key` Tab/Enter/Space)."
+                else ->
+                    "Touch landed inside isolated $frameLabel without verified state change. Do NOT retry nearby coordinates or call `extract_page_content` (DOM is isolated). Try keyboard navigation (`press_key` Tab/Enter/Space), scroll to reveal a reachable control, or pause via `ask_user`."
+            }
+            if (shouldPause) state = RecoveryState.BLOCKED
+            return RecoveryDecision(
+                nextState = state,
+                failureCause = cause,
+                recommendedStrategy = if (hasA11y) EscalationStrategy.ACCESSIBLE_ROLE_LOOKUP else EscalationStrategy.KEYBOARD_OR_OUTSIDE_CLICK,
+                shouldRefreshState = true,
+                shouldRetrySameAction = false,
+                shouldDeduplicate = true,
+                shouldPauseAsBlocked = shouldPause,
+                guidance = guidance,
+                traceLines = traces
+            )
+        }
+
+        if (cause == FailureCause.TARGET_IS_CONTAINER) {
+            return RecoveryDecision(
+                nextState = RecoveryState.ESCALATING_STRATEGY,
+                failureCause = cause,
+                recommendedStrategy = EscalationStrategy.ACCESSIBLE_ROLE_LOOKUP,
+                shouldRefreshState = true,
+                shouldRetrySameAction = false,
+                shouldDeduplicate = true,
+                guidance = "Tap hit an `<iframe>` container instead of an interactive control inside it. Do NOT repeat those coordinates — pick a concrete DOM/same-origin/`[A11Y]` control or call `ocr_screen` to locate the specific control label.",
+                traceLines = traces
+            )
+        }
+
         // Handle repeated Escape or coordinate-guessing loops without overlay info
         if (consecutiveEscapeCount >= 2 || consecutiveClickAtCount >= 2) {
-            val guidance = if (consecutiveEscapeCount >= 2) {
-                "Repeated Escape did not change the page (${consecutiveEscapeCount}x). STOP pressing Escape — switch to `dismiss_overlay`, `extract_content`, or navigate to an alternative source."
+            val blockedByIframe = after.hasInaccessibleIframe || before.hasInaccessibleIframe
+            val guidance = when {
+                consecutiveEscapeCount >= 2 ->
+                    "Repeated Escape did not change the page (${consecutiveEscapeCount}x). STOP pressing Escape — switch to `dismiss_overlay`, `extract_content`, or navigate to an alternative source."
+                blockedByIframe ->
+                    "Repeated coordinate clicks (`click_at`) failed (${consecutiveClickAtCount}x) on a page containing an isolated cross-origin iframe. Do NOT repeat failed coordinates or call `extract_page_content` — switch to `[A11Y]` controls, keyboard Tab/Enter, or ask the user via `ask_user`."
+                else ->
+                    "Repeated coordinate clicks (`click_at`) failed (${consecutiveClickAtCount}x). STOP guessing coordinates — inspect the overlay container with `dismiss_overlay`, use `ocr_screen`, or use `extract_content`."
+            }
+            val autoAction = if (!blockedByIframe && consecutiveClickAtCount >= 2) {
+                AgentAction.Browser(BrowserOperation.EXTRACT_PAGE_CONTENT, emptyMap())
             } else {
-                "Repeated coordinate clicks (`click_at`) failed (${consecutiveClickAtCount}x). STOP guessing coordinates — inspect the overlay container with `dismiss_overlay`, use `ocr_screen`, or use `extract_content`."
+                null
             }
             return RecoveryDecision(
                 nextState = RecoveryState.ESCALATING_STRATEGY,
                 failureCause = cause,
-                recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
+                recommendedStrategy = if (blockedByIframe) EscalationStrategy.KEYBOARD_OR_OUTSIDE_CLICK else EscalationStrategy.DIRECT_DOM_EXTRACTION,
                 shouldRefreshState = true,
                 shouldDeduplicate = true,
-                autoRecoveryAction = AgentAction.Browser(
-                    BrowserOperation.EXTRACT_PAGE_CONTENT,
-                    emptyMap()
-                ),
+                autoRecoveryAction = autoAction,
                 guidance = guidance,
                 traceLines = traces
             )
@@ -408,8 +578,8 @@ class RecoveryEngine(
                     recommendedStrategy = EscalationStrategy.DOM_OVERLAY_INSPECTION,
                     shouldRefreshState = true,
                     shouldRetrySameAction = false,
-                    shouldDeduplicate = false,
-                    guidance = "Target exists in DOM but remains outside viewport (not an overlay occlusion). Try scrolling the specific container or using `find_in_document` / `extract_element`.",
+                    shouldDeduplicate = true,
+                    guidance = "Target exists in DOM but remains outside viewport. Do NOT repeat the same scroll strategy — switch immediately to `strategy='container'` or `strategy='incremental'` (or verify via cached DOM geometry).",
                     traceLines = traces
                 )
             }
@@ -473,15 +643,22 @@ class RecoveryEngine(
             )
         }
 
-        // Handle stuck scroll -> switch to keyword search or extract_page_content
-        if (cause == FailureCause.SCROLL_STUCK && consecutiveScrollFailCount >= 2) {
+        // Handle stuck scroll immediately on first zero-delta failure -> switch strategy right away
+        if (cause == FailureCause.SCROLL_STUCK) {
+            val navGuard = if (navigationProhibited) " Do NOT navigate to a URL fragment or another page." else ""
+            val msg = if (consecutiveScrollFailCount >= 2) {
+                "Scroll made no progress (${consecutiveScrollFailCount}x). Switch scroll strategy (`container`/`incremental`), inspect nested [SCROLL-ID] containers, or use `find_in_document` / `extract_element`.$navGuard"
+            } else {
+                "Scroll produced no viewport change (failed action). Do NOT repeat the same scroll — switch immediately to a different scroll strategy (`container` or `incremental`).$navGuard"
+            }
             return RecoveryDecision(
                 nextState = RecoveryState.ESCALATING_STRATEGY,
                 failureCause = cause,
-                recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
+                recommendedStrategy = if (consecutiveScrollFailCount >= 2) EscalationStrategy.DIRECT_DOM_EXTRACTION else EscalationStrategy.DOM_OVERLAY_INSPECTION,
                 shouldRefreshState = true,
+                shouldRetrySameAction = false,
                 shouldDeduplicate = true,
-                guidance = "Scroll made no progress (${consecutiveScrollFailCount}x). Check nested [SCROLL-ID] containers, or switch to `find_in_document` / `extract_page_content`.",
+                guidance = msg,
                 traceLines = traces
             )
         }
@@ -665,6 +842,13 @@ class RecoveryEngine(
                 snapshot.overlays.take(2).forEach { add(it.take(60)) }
             }
             snapshot.validationErrors.take(2).forEach { add("Validation: ${it.take(60)}") }
+            snapshot.dominantInaccessibleIframe?.let { iframe ->
+                add("Cross-origin iframe [${iframe.id}] '${iframe.label}' cov=${(iframe.viewportCoverage * 100).toInt()}% (DOM isolated)")
+            }
+            failedCoordClusters.takeLast(4).forEach { c ->
+                val tag = if (c.isCrossOriginIframe) "cross-origin iframe" else c.hitTag.ifBlank { "no-change" }
+                add("AVOID COORDS @(${"%.2f".format(c.normX)},${"%.2f".format(c.normY)}) r=${"%.2f".format(c.radius)} [$tag, x${c.attempts}]")
+            }
         }
         val available = overlayController.availableStrategies(primary, tested, hasOcrDismiss)
         return StructuredTaskState(
@@ -694,6 +878,8 @@ class RecoveryEngine(
             val r = result.reason.lowercase()
             return when {
                 r.contains("disappeared") || r.contains("stale") || r.contains("detached") -> FailureCause.STALE_ELEMENT
+                r.contains("cross-origin iframe") -> FailureCause.CROSS_ORIGIN_IFRAME
+                r.contains("iframe container") -> FailureCause.TARGET_IS_CONTAINER
                 r.contains("not found") -> FailureCause.ELEMENT_NOT_FOUND
                 r.contains("covered") || r.contains("overlay") || r.contains("intercept") -> FailureCause.OVERLAY_BLOCKING
                 r.contains("scroll") -> FailureCause.SCROLL_STUCK
@@ -715,6 +901,50 @@ class RecoveryEngine(
             }
         }
         return if (!stateChanged) FailureCause.NO_DOM_CHANGE else FailureCause.WRONG_TARGET_OR_COORDS
+    }
+
+    private fun recordFailedCoord(
+        x: Float,
+        y: Float,
+        reason: String,
+        hitTag: String,
+        iframeId: String?,
+        isCrossOrigin: Boolean
+    ) {
+        val idx = failedCoordClusters.indexOfFirst { it.contains(x, y) }
+        if (idx >= 0) {
+            val prev = failedCoordClusters[idx]
+            failedCoordClusters[idx] = prev.copy(
+                attempts = prev.attempts + 1,
+                reason = reason.ifBlank { prev.reason },
+                hitTag = hitTag.ifBlank { prev.hitTag },
+                iframeId = iframeId ?: prev.iframeId,
+                isCrossOriginIframe = prev.isCrossOriginIframe || isCrossOrigin,
+                lastTimestamp = System.currentTimeMillis()
+            )
+        } else {
+            failedCoordClusters.add(
+                FailedCoordCluster(
+                    normX = x.coerceIn(0f, 1f),
+                    normY = y.coerceIn(0f, 1f),
+                    radius = FailedCoordCluster.DEFAULT_RADIUS,
+                    reason = reason,
+                    hitTag = hitTag,
+                    iframeId = iframeId,
+                    isCrossOriginIframe = isCrossOrigin
+                )
+            )
+            while (failedCoordClusters.size > 16) {
+                failedCoordClusters.removeAt(0)
+            }
+        }
+    }
+
+    private fun extractClickAtCoords(action: AgentAction): Pair<Float, Float>? {
+        if (action !is AgentAction.Browser || action.operation != BrowserOperation.CLICK_AT) return null
+        val x = action.arguments["x"]?.toFloatOrNull() ?: return null
+        val y = action.arguments["y"]?.toFloatOrNull() ?: return null
+        return x.coerceIn(0f, 1f) to y.coerceIn(0f, 1f)
     }
 
     private fun inferStrategyUsed(action: AgentAction, before: DomSnapshot): EscalationStrategy? {
@@ -745,8 +975,12 @@ class RecoveryEngine(
         else -> EscalationStrategy.ACCESSIBLE_ROLE_LOOKUP
     }
 
-    private fun buildStateKey(snapshot: DomSnapshot): String =
-        "${snapshot.url}|${snapshot.scrollY / 60}|ov=${snapshot.overlayFingerprint.hashCode()}"
+    private fun buildStateKey(snapshot: DomSnapshot): String {
+        val baseUrl = PageActionCache.stripFragment(snapshot.url)
+        val textHash = snapshot.visibleText.replace(Regex("\\s+"), " ").trim().take(600).hashCode()
+        val flagsHash = snapshot.elements.take(60).joinToString(",") { "${it.id}:${it.stateFlags}" }.hashCode()
+        return "$baseUrl|${snapshot.scrollX / 24}|${snapshot.scrollY / 24}|h=${snapshot.docHeight / 40}|ov=${snapshot.overlayFingerprint.hashCode()}|e=${snapshot.elements.size}|hd=${snapshot.headingNodes.size}|t=$textHash|f=$flagsHash"
+    }
 
     private fun describeTarget(action: AgentAction): String = when (action) {
         is AgentAction.Browser -> {

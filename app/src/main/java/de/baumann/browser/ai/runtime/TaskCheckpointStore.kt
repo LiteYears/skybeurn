@@ -64,8 +64,9 @@ class TaskCheckpointStore(private val storageFile: File) {
         if (task != null) {
             val stepsArr = JSONArray()
             task.steps.forEach { step ->
+                val safeArgs = de.baumann.browser.ai.security.CredentialRedactor.redactActionArgs(step.arguments)
                 val argsObj = JSONObject()
-                step.arguments.forEach { (k, v) -> argsObj.put(k, v) }
+                safeArgs.forEach { (k, v) -> argsObj.put(k, v) }
                 stepsArr.put(
                     JSONObject()
                         .put("id", step.id)
@@ -73,8 +74,8 @@ class TaskCheckpointStore(private val storageFile: File) {
                         .put("surface", step.surface.name)
                         .put("actionName", step.actionName)
                         .put("arguments", argsObj)
-                        .put("thought", step.thought)
-                        .put("resultSummary", step.resultSummary)
+                        .put("thought", de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(step.thought))
+                        .put("resultSummary", de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(step.resultSummary))
                         .put("verificationStatus", step.verificationStatus.name)
                         .put("verificationDetail", step.verificationDetail)
                         .put("timestamp", step.timestamp)
@@ -86,7 +87,7 @@ class TaskCheckpointStore(private val storageFile: File) {
                 "task",
                 JSONObject()
                     .put("id", task.id)
-                    .put("goal", task.goal)
+                    .put("goal", de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(task.goal))
                     .put("status", task.status.name)
                     .put("createdAt", task.createdAt)
                     .put("updatedAt", task.updatedAt)
@@ -106,7 +107,7 @@ class TaskCheckpointStore(private val storageFile: File) {
                 JSONObject()
                     .put("id", m.id)
                     .put("role", m.role.name)
-                    .put("text", m.text)
+                    .put("text", de.baumann.browser.ai.security.CredentialRedactor.redactInlineSecrets(m.text))
                     .put("timestamp", m.timestamp)
                     .put("stepId", m.stepId ?: JSONObject.NULL)
             )

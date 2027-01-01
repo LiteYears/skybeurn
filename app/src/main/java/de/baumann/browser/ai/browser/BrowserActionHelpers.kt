@@ -103,6 +103,28 @@ object BrowserActionHelpers {
     }
 
     /**
+     * Returns true when a scroll command produced no meaningful viewport movement
+     * even though the scroll position was not already at the target boundary.
+     */
+    fun isScrollStuck(
+        direction: String,
+        beforePos: Int,
+        afterPos: Int,
+        maxPos: Int,
+        alreadyVisible: Boolean = false,
+        contentExpanded: Boolean = false
+    ): Boolean {
+        if (alreadyVisible || contentExpanded) return false
+        val delta = kotlin.math.abs(afterPos - beforePos)
+        if (delta >= 4) return false
+        return when (direction.lowercase()) {
+            "down", "bottom", "right" -> maxPos > 0 && beforePos < maxPos - 4
+            "up", "top", "left" -> beforePos > 4
+            else -> true
+        }
+    }
+
+    /**
      * Evaluates consecutive DOM/navigation/network samples to decide whether
      * condition-based idle waiting should terminate immediately.
      */
@@ -162,5 +184,55 @@ object BrowserActionHelpers {
         }
 
         return IdleWaitEvaluation(shouldStop = false)
+    }
+
+    private val STYLE_TAG_REGEX = Regex("""(?is)<style\b[^>]*>.*?</style>|<script\b[^>]*>.*?</script>""")
+    private val CSS_RULE_HEAD_REGEX = Regex("""(?:@[a-zA-Z-]+[^\{]*|[.#][a-zA-Z0-9_-]+(?:[\s>+~,:().#\[\]="\'-]*[a-zA-Z0-9_-]*)*|[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+)\s*$""")
+
+    /**
+     * Strips leaked CSS rule blocks (e.g. MediaWiki TemplateStyles `.mw-parser-output .ambox{...}`
+     * and nested `@media ... { ... }` blocks) from extracted DOM text while preserving real prose
+     * and paragraph newlines.
+     */
+    fun sanitizeExtractedText(raw: String): String {
+        if (raw.isBlank()) return ""
+        val withoutTags = STYLE_TAG_REGEX.replace(raw, " ")
+        val out = StringBuilder(withoutTags.length)
+        var i = 0
+        val n = withoutTags.length
+        while (i < n) {
+            val ch = withoutTags[i]
+            if (ch == '{') {
+                // Find matching closing brace (supports nested @media / @supports blocks)
+                var depth = 1
+                var j = i + 1
+                while (j < n && depth > 0) {
+                    when (withoutTags[j]) {
+                        '{' -> depth++
+                        '}' -> depth--
+                    }
+                    j++
+                }
+                val inside = withoutTags.substring(i + 1, (j - 1).coerceAtLeast(i + 1))
+                val lookbackStart = (out.length - 140).coerceAtLeast(0)
+                val prefix = out.substring(lookbackStart)
+                val looksLikeCssBody = inside.contains(':') && (inside.contains(';') || inside.contains("var(") || inside.contains('{') || inside.contains('}'))
+                val headMatch = CSS_RULE_HEAD_REGEX.find(prefix)
+                if (looksLikeCssBody && headMatch != null && depth == 0) {
+                    val removeFrom = lookbackStart + headMatch.range.first
+                    out.delete(removeFrom, out.length)
+                    out.append(' ')
+                    i = j
+                    continue
+                }
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
+            .lineSequence()
+            .map { it.replace(Regex("[ \\t\\x0B\\f\\r]+"), " ").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
     }
 }

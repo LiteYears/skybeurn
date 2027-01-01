@@ -263,9 +263,57 @@ class BrowserStateSynchronizer(
         val activeIndex = tabs.firstOrNull { it.isActive }?.index ?: 0
         val tabCount = tabs.size.coerceAtLeast(1)
 
-        val raw = domObserver.observe(webView)
+        val observed = domObserver.observe(webView)
+        val liveCalibration = if (webView != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                val loc = IntArray(2)
+                webView.getLocationInWindow(loc)
+                observed.calibration.copy(
+                    webViewWidthPx = webView.width,
+                    webViewHeightPx = webView.height,
+                    windowOffsetX = loc[0],
+                    windowOffsetY = loc[1]
+                )
+            }
+        } else {
+            observed.calibration
+        }
+
+        val hasCachedOcr = state.viewport.ocrRegions.isNotEmpty() &&
+            observed.url.substringBefore('#') == state.navigation.url.substringBefore('#')
+        val shouldCaptureVisual = allowOcr &&
+            ocrEngine != null &&
+            webView != null &&
+            (hasCachedOcr || ocrNeeded(observed))
+        val visualSig = if (shouldCaptureVisual) {
+            runCatching { ocrEngine!!.captureVisualSignature(webView) }.getOrNull()
+        } else null
+
+        val needsHybridFallback = observed.elements.size <= 5 || observed.hasInaccessibleIframe || observed.hasCanvas
+        val a11yTargets = if (webView != null && needsHybridFallback) {
+            runCatching { AccessibilityTreeInspector.inspect(webView) }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val raw = observed.copy(
+            calibration = liveCalibration,
+            accessibilityTargets = a11yTargets,
+            visualSignature = visualSig
+        )
+
         val ocrKey = ocrCacheKey(raw)
-        val reuseOcr = ocrKey == state.viewport.ocrKey &&
+        val sameExactViewport = raw.url == state.navigation.url &&
+            kotlin.math.abs(raw.scrollY - state.scroll.scrollY) < 20 &&
+            kotlin.math.abs(raw.scrollX - state.scroll.scrollX) < 20 &&
+            kotlin.math.abs(raw.docHeight - state.scroll.docHeight) < 40 &&
+            raw.overlayFingerprint == state.overlay.fingerprint
+        val visualChanged = !sameExactViewport &&
+            visualSig != null && state.snapshot.visualSignature != null &&
+            de.baumann.browser.ai.vision.VisualDeltaVerifier.compare(
+                state.snapshot.visualSignature,
+                visualSig
+            )?.significant == true
+        val reuseOcr = !visualChanged &&
+            ocrKey == state.viewport.ocrKey &&
             raw.overlayFingerprint == state.overlay.fingerprint &&
             raw.url == state.navigation.url &&
             state.viewport.ocrRegions.isNotEmpty()

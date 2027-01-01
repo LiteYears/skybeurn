@@ -51,6 +51,10 @@ class AiProviderClient(
         budgetSummary: String? = null,
         forceToolChoice: Boolean = false,
         compactMode: Boolean = false,
+        loginStateSummary: String = "",
+        vaultSummary: String = "",
+        compactTaskState: String = "",
+        lastExtractedContent: String = "",
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -67,7 +71,11 @@ class AiProviderClient(
                 structuredState = structuredState,
                 ledger = ledger,
                 budgetSummary = budgetSummary,
-                compactMode = compactMode
+                compactMode = compactMode,
+                loginStateSummary = loginStateSummary,
+                vaultSummary = vaultSummary,
+                compactTaskState = compactTaskState,
+                lastExtractedContent = lastExtractedContent
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
@@ -583,6 +591,7 @@ class AiProviderClient(
             "click_element" -> AgentAction.Browser(BrowserOperation.CLICK_ELEMENT, args)
             "click_at" -> AgentAction.Browser(BrowserOperation.CLICK_AT, args)
             "fill_field" -> AgentAction.Browser(BrowserOperation.FILL_FIELD, args)
+            "fill_vault_credential" -> AgentAction.Browser(BrowserOperation.FILL_VAULT_CREDENTIAL, args)
             "select_option" -> AgentAction.Browser(BrowserOperation.SELECT_OPTION, args)
             "press_enter" -> AgentAction.Browser(BrowserOperation.PRESS_ENTER, args)
             "press_key" -> AgentAction.Browser(BrowserOperation.PRESS_KEY, args)

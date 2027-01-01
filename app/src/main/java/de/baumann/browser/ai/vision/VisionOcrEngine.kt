@@ -97,6 +97,39 @@ class VisionOcrEngine {
         }
     }
 
+    /**
+     * Captures a compact downsampled visual fingerprint (`24x24` grid) in milliseconds
+     * without running ML Kit OCR — used to verify local/global visual state changes
+     * inside cross-origin iframes and canvas interfaces.
+     */
+    suspend fun captureVisualSignature(
+        webView: WebView?,
+        gridSize: Int = VisualDeltaVerifier.DEFAULT_GRID
+    ): VisualSignature? {
+        if (webView == null) return null
+        val captured = captureWebViewBitmap(webView, maxDimension = 360) ?: return null
+        val (bitmap, _, _) = captured
+        return try {
+            val n = gridSize.coerceIn(8, 48)
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return null
+            val cells = IntArray(n * n)
+            for (y in 0 until n) {
+                val py = ((y + 0.5f) * h / n).toInt().coerceIn(0, h - 1)
+                for (x in 0 until n) {
+                    val px = ((x + 0.5f) * w / n).toInt().coerceIn(0, w - 1)
+                    cells[y * n + x] = bitmap.getPixel(px, py)
+                }
+            }
+            VisualSignature(n, cells)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+    }
+
     fun close() {
         runCatching { recognizer.close() }
     }

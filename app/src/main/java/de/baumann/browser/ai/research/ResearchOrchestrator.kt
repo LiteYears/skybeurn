@@ -290,13 +290,22 @@ class ResearchOrchestrator(
         val needsMoreHosts = ledger.isMultiSiteResearch && ledger.inspectedHosts.size < minDistinctSources
 
         if (consecutiveDupContent >= 2) {
+            val guidance = if (ledger.isMultiSiteResearch) {
+                nextRequiredSourceAction()
+            } else {
+                "Stop re-extracting the same text — use the LATEST EXTRACTED CONTENT already returned in your prompt, try a different heading/offset, or call `complete_task`."
+            }
             return ExtractionGateDecision(
                 allowed = false,
-                reason = "Source '$host' returned identical duplicate content ${consecutiveDupContent}x in a row. Stop re-extracting here and move to another section or domain.",
-                recommendedAction = nextRequiredSourceAction()
+                reason = if (ledger.isMultiSiteResearch) {
+                    "Source '$host' returned identical duplicate content ${consecutiveDupContent}x in a row. Stop re-extracting here and move to another section or domain."
+                } else {
+                    "Identical content already extracted ${consecutiveDupContent}x on '$host'. Read the LATEST EXTRACTED CONTENT above instead of repeating."
+                },
+                recommendedAction = guidance
             )
         }
-        if (isNearDuplicateQuery && (dupCount >= 1 || (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer))) {
+        if (ledger.isMultiSiteResearch && isNearDuplicateQuery && (dupCount >= 1 || (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer))) {
             return ExtractionGateDecision(
                 allowed = false,
                 reason = "Near-duplicate extraction query on '$host'. Use a different missing-field keyword or switch to another source.",

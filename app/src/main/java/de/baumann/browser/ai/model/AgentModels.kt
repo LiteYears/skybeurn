@@ -91,10 +91,17 @@ data class AgentConfig(
     val showLiveCursor: Boolean = true,
     val autoPeekBrowser: Boolean = true,
     val typingSpeed: TypingSpeed = TypingSpeed.NATURAL,
-    val budgetConfig: ExecutionBudgetConfig = ExecutionBudgetConfig()
+    val budgetConfig: ExecutionBudgetConfig = ExecutionBudgetConfig(),
+    val remotePlaywrightEnabled: Boolean = false,
+    val remotePlaywrightEndpoint: String = "",
+    val remotePlaywrightApiKey: String = "",
+    val remotePlaywrightAutoEscalate: Boolean = true
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || preset == ProviderPreset.CUSTOM)
+
+    val isRemotePlaywrightConfigured: Boolean
+        get() = remotePlaywrightEnabled && remotePlaywrightEndpoint.isNotBlank()
 }
 
 data class ChatMessage(
@@ -192,7 +199,8 @@ data class DomElement(
     val normY: Float = 0f,
     val occluded: Boolean = false,
     val stateFlags: String = "",
-    val inShadowOrFrame: Boolean = false
+    val inShadowOrFrame: Boolean = false,
+    val frameId: String = ""
 ) {
     val displayLabel: String
         get() = listOf(label, text, href)
@@ -244,7 +252,9 @@ enum class FailureCause {
     VALIDATION_ERROR,
     EXECUTION_STALLED,
     POLICY_REJECTED,
-    ELEMENT_NOT_FOUND
+    ELEMENT_NOT_FOUND,
+    CROSS_ORIGIN_IFRAME,
+    TARGET_IS_CONTAINER
 }
 
 enum class EscalationStrategy(val rank: Int, val label: String) {
@@ -358,11 +368,26 @@ data class DomSnapshot(
     val tabCount: Int = 1,
     val overlayInfos: List<OverlayInfo> = emptyList(),
     val headingNodes: List<HeadingNode> = emptyList(),
+    val iframes: List<IframeInfo> = emptyList(),
+    val accessibilityTargets: List<ScreenTarget> = emptyList(),
+    val calibration: CoordinateCalibration = CoordinateCalibration(),
+    val visualSignature: de.baumann.browser.ai.vision.VisualSignature? = null,
     val stale: Boolean = false,
     val invalidationReason: String = ""
 ) {
     val isBlank: Boolean
         get() = url.isBlank() || url == "about:blank"
+
+    val hasInaccessibleIframe: Boolean
+        get() = iframes.any { !it.accessible && it.inaccessibleReason != "empty" }
+
+    val dominantInaccessibleIframe: IframeInfo?
+        get() = iframes
+            .filter { !it.accessible && it.isDominant }
+            .maxByOrNull { it.viewportCoverage }
+
+    val screenTargets: List<ScreenTarget>
+        get() = ScreenTargetResolver.buildTargets(this)
 
     val scrollPercent: Int
         get() = if (maxScrollY <= 0) 100 else ((scrollY.toFloat() / maxScrollY.toFloat()) * 100f).toInt().coerceIn(0, 100)
@@ -443,6 +468,18 @@ data class DomSnapshot(
         } else if (headings.isNotEmpty()) {
             sb.appendLine("Page structure (headings): ${headings.take(10).joinToString(" | ")}")
         }
+        if (iframes.isNotEmpty()) {
+            sb.appendLine("IFRAMES DETECTED (${iframes.size}):")
+            iframes.take(6).forEach { f ->
+                val accessTag = if (f.accessible) "SAME-ORIGIN" else "CROSS-ORIGIN/${f.inaccessibleReason.uppercase().ifBlank { "ISOLATED" }}"
+                val cov = (f.viewportCoverage * 100f).toInt().coerceIn(0, 100)
+                val originPart = f.origin.ifBlank { f.src.take(40) }.ifBlank { "unknown-origin" }
+                sb.appendLine("  [${f.id}] d=${f.depth} $accessTag cov=$cov% box=(${"%.2f".format(f.box.left)},${"%.2f".format(f.box.top)})..(${"%.2f".format(f.box.right)},${"%.2f".format(f.box.bottom)}) origin=$originPart")
+            }
+            dominantInaccessibleIframe?.let { dom ->
+                sb.appendLine("  ! Dominant cross-origin iframe [${dom.id}] covers ${(dom.viewportCoverage * 100f).toInt()}% — parent JS cannot inspect its controls. Do NOT repeat extract_page_content or re-tap failed coords; rely on OCR/Accessibility and verify visual change after any tap.")
+            }
+        }
         if (hasCanvas) {
             sb.appendLine("Note: Page contains <canvas> UI — prefer OCR coordinates (click_at) if target is not in DOM.")
         }
@@ -454,16 +491,24 @@ data class DomSnapshot(
                 val occludedTag = if (el.occluded) " [COVERED]" else ""
                 val stateTag = if (el.stateFlags.isNotBlank()) " [${el.stateFlags}]" else ""
                 val shadowTag = if (el.inShadowOrFrame) " [DEEP]" else ""
+                val frameTag = if (el.frameId.isNotBlank()) " [${el.frameId}]" else ""
                 val typePart = if (el.inputType.isNotBlank()) " type=${el.inputType}" else ""
                 val rolePart = if (el.role.isNotBlank()) " role=${el.role}" else ""
                 val hrefPart = if (el.href.isNotBlank() && el.tag == "a") " href=${el.href}" else ""
                 val posPart = if (el.normX > 0f || el.normY > 0f) {
                     " @(${"%.2f".format(el.normX)},${"%.2f".format(el.normY)})"
                 } else ""
-                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$posPart$stateTag$shadowTag$disabledTag$occludedTag$sensitiveTag ${el.displayLabel}")
+                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$posPart$stateTag$shadowTag$frameTag$disabledTag$occludedTag$sensitiveTag ${el.displayLabel}")
             }
         } else {
             sb.appendLine("Visible interactive elements: none detected in viewport")
+        }
+        if (accessibilityTargets.isNotEmpty()) {
+            sb.appendLine("Accessibility-exposed controls (${minOf(accessibilityTargets.size, 18)} of ${accessibilityTargets.size}):")
+            accessibilityTargets.take(18).forEach { a ->
+                val fTag = a.iframeId?.let { " [$it]" }.orEmpty()
+                sb.appendLine("  [A11Y] role=${a.role} @(${"%.2f".format(a.centerX)},${"%.2f".format(a.centerY)})$fTag ${a.label.take(64)}")
+            }
         }
         if (ocrRegions.isNotEmpty()) {
             val selectedOcr = de.baumann.browser.ai.vision.OcrPostProcessor.selectForPrompt(
@@ -474,9 +519,11 @@ data class DomSnapshot(
             if (selectedOcr.isNotEmpty()) {
                 sb.appendLine("On-screen OCR text map (use click_at with x,y if DOM misses a target):")
                 selectedOcr.forEach { r ->
+                    val frame = calibration.resolveDeepestIframeAt(r.normX, r.normY, iframes)
+                    val iframeTag = if (frame != null && !frame.accessible) " [X-IFRAME:${frame.id}]" else if (frame != null) " [${frame.id}]" else ""
                     val tag = if (r.isActionable) "[OCR*]" else "[OCR]"
                     val confTag = if (r.confidence in 0f..0.55f) " ~" else ""
-                    sb.appendLine("  $tag @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)})$confTag \"${r.text.take(70)}\"")
+                    sb.appendLine("  $tag @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)})$iframeTag$confTag \"${r.text.take(70)}\"")
                 }
             }
         }

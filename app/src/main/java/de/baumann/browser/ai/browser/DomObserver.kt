@@ -93,7 +93,8 @@ class DomObserver {
                         normY = (cy / vh).coerceIn(0f, 1f),
                         occluded = item.optBoolean("occluded", false),
                         stateFlags = item.optString("state", ""),
-                        inShadowOrFrame = item.optBoolean("deep", false)
+                        inShadowOrFrame = item.optBoolean("deep", false),
+                        frameId = item.optString("frameId", "")
                     )
                 )
             }
@@ -237,6 +238,49 @@ class DomObserver {
                 )
             }
 
+            val iframesArr = obj.optJSONArray("iframes") ?: JSONArray()
+            val iframes = ArrayList<de.baumann.browser.ai.model.IframeInfo>(iframesArr.length())
+            for (i in 0 until iframesArr.length()) {
+                val item = iframesArr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "frame-${i + 1}")
+                val left = item.optDouble("left", 0.0).toFloat()
+                val top = item.optDouble("top", 0.0).toFloat()
+                val right = item.optDouble("right", 0.0).toFloat()
+                val bottom = item.optDouble("bottom", 0.0).toFloat()
+                val box = de.baumann.browser.ai.model.NormalizedBox(
+                    left = (left / vw).coerceIn(0f, 1f),
+                    top = (top / vh).coerceIn(0f, 1f),
+                    right = (right / vw).coerceIn(0f, 1f),
+                    bottom = (bottom / vh).coerceIn(0f, 1f)
+                )
+                val cov = item.optDouble("coverage", box.area.toDouble()).toFloat().coerceIn(0f, 1f)
+                iframes.add(
+                    de.baumann.browser.ai.model.IframeInfo(
+                        id = id,
+                        parentId = item.optString("parentId", ""),
+                        depth = item.optInt("depth", 0),
+                        name = item.optString("name", ""),
+                        title = item.optString("title", ""),
+                        src = item.optString("src", ""),
+                        origin = item.optString("origin", ""),
+                        accessible = item.optBoolean("accessible", false),
+                        inaccessibleReason = item.optString("inaccessibleReason", ""),
+                        box = box,
+                        viewportCoverage = cov,
+                        isSandboxed = item.optBoolean("sandboxed", false)
+                    )
+                )
+            }
+
+            val calibration = de.baumann.browser.ai.model.CoordinateCalibration(
+                cssViewportWidth = vw,
+                cssViewportHeight = vh,
+                devicePixelRatio = obj.optDouble("dpr", 1.0).toFloat().coerceAtLeast(0.5f),
+                visualViewportOffsetX = obj.optDouble("vvOffsetX", 0.0).toFloat(),
+                visualViewportOffsetY = obj.optDouble("vvOffsetY", 0.0).toFloat(),
+                visualViewportScale = obj.optDouble("vvScale", 1.0).toFloat().coerceAtLeast(0.25f)
+            )
+
             DomSnapshot(
                 url = obj.optString("url", ""),
                 title = obj.optString("title", ""),
@@ -258,7 +302,9 @@ class DomObserver {
                 maxScrollX = obj.optInt("maxScrollX", 0),
                 readyState = obj.optString("readyState", ""),
                 overlayInfos = overlayInfos,
-                headingNodes = headingNodes
+                headingNodes = headingNodes,
+                iframes = iframes,
+                calibration = calibration
             )
         }.getOrDefault(DomSnapshot())
     }
@@ -291,35 +337,103 @@ class DomObserver {
     var maxSy = Math.max(0, docH - vh);
     var maxSx = Math.max(0, docW - vw);
 
-    // Clear previous tracking attributes across document, shadow roots, and same-origin iframes.
-    function collectRoots(root, out, depth) {
+    var vv = window.visualViewport || null;
+    var vvOffsetX = vv ? (vv.offsetLeft || 0) : 0;
+    var vvOffsetY = vv ? (vv.offsetTop || 0) : 0;
+    var vvScale = vv ? (vv.scale || 1) : 1;
+    var dpr = window.devicePixelRatio || 1;
+
+    var iframes = [];
+    var nextFrameNum = 1;
+
+    function safeOrigin(rawSrc) {
+      try {
+        if (!rawSrc || rawSrc === 'about:blank') return '';
+        var u = new URL(rawSrc, location.href);
+        return u.origin || '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    // Collect roots & full iframe metadata recursively across shadow roots and same-origin iframes.
+    // Strictly respects cross-origin isolation: inaccessible iframes are recorded as metadata only.
+    function collectRoots(root, out, depth, parentOffX, parentOffY, parentFrameId) {
       if (!root || depth > 3 || out.length > 25) return;
-      out.push({ root: root, offsetX: 0, offsetY: 0, deep: depth > 0 });
+      out.push({ root: root, offsetX: parentOffX, offsetY: parentOffY, deep: depth > 0, frameId: parentFrameId });
       try {
         var nodes = root.querySelectorAll('*');
         var limit = Math.min(nodes.length, 600);
         for (var i = 0; i < limit; i++) {
           var n = nodes[i];
           if (n.shadowRoot) {
-            out.push({ root: n.shadowRoot, offsetX: 0, offsetY: 0, deep: true });
+            out.push({ root: n.shadowRoot, offsetX: parentOffX, offsetY: parentOffY, deep: true, frameId: parentFrameId });
           }
-          if (n.tagName === 'IFRAME') {
+          if (n.tagName === 'IFRAME' && iframes.length < 16) {
+            var ir = n.getBoundingClientRect();
+            if (ir.width < 12 || ir.height < 12) continue;
+            var fid = parentFrameId ? (parentFrameId + '.' + nextFrameNum) : ('frame-' + nextFrameNum);
+            nextFrameNum++;
+            var absL = ir.left + parentOffX;
+            var absT = ir.top + parentOffY;
+            var absR = ir.right + parentOffX;
+            var absB = ir.bottom + parentOffY;
+            var visW = Math.max(0, Math.min(vw, absR) - Math.max(0, absL));
+            var visH = Math.max(0, Math.min(vh, absB) - Math.max(0, absT));
+            var cov = (visW * visH) / Math.max(1, vw * vh);
+            var rawSrc = n.getAttribute('src') || '';
+            var sandboxAttr = n.getAttribute('sandbox');
+            var isSandboxed = sandboxAttr !== null;
+            var originStr = safeOrigin(rawSrc);
+            var accessible = false;
+            var inaccessibleReason = '';
+            var idoc = null;
             try {
-              var idoc = n.contentDocument;
+              idoc = n.contentDocument;
               if (idoc && idoc.body) {
-                var ir = n.getBoundingClientRect();
-                if (ir.width > 12 && ir.height > 12) {
-                  out.push({ root: idoc, offsetX: ir.left, offsetY: ir.top, deep: true });
-                }
+                // Confirm readable DOM under same-origin policy
+                void idoc.body.childNodes.length;
+                accessible = true;
+              } else if (!rawSrc || rawSrc === 'about:blank') {
+                inaccessibleReason = 'empty';
+              } else if (isSandboxed && String(sandboxAttr).indexOf('allow-same-origin') < 0) {
+                inaccessibleReason = 'sandboxed';
+              } else {
+                inaccessibleReason = 'cross-origin';
               }
-            } catch (_) {}
+            } catch (_) {
+              accessible = false;
+              inaccessibleReason = (isSandboxed && String(sandboxAttr).indexOf('allow-same-origin') < 0) ? 'sandboxed' : 'cross-origin';
+            }
+
+            iframes.push({
+              id: fid,
+              parentId: parentFrameId || '',
+              depth: depth,
+              name: (n.getAttribute('name') || '').slice(0, 48),
+              title: (n.getAttribute('title') || n.getAttribute('aria-label') || '').slice(0, 60),
+              src: rawSrc.slice(0, 120),
+              origin: originStr,
+              accessible: accessible,
+              inaccessibleReason: inaccessibleReason,
+              sandboxed: isSandboxed,
+              left: Math.round(absL),
+              top: Math.round(absT),
+              right: Math.round(absR),
+              bottom: Math.round(absB),
+              coverage: Math.round(cov * 1000) / 1000
+            });
+
+            if (accessible && idoc && depth < 3) {
+              collectRoots(idoc, out, depth + 1, absL, absT, fid);
+            }
           }
         }
       } catch (_) {}
     }
 
     var roots = [];
-    collectRoots(document, roots, 0);
+    collectRoots(document, roots, 0, 0, 0, '');
 
     for (var ri = 0; ri < roots.length; ri++) {
       var r = roots[ri].root;
@@ -487,7 +601,7 @@ class DomObserver {
       if (!ht) continue;
       var hRect = hNodes[hi].getBoundingClientRect();
       var lvl = parseInt(hNodes[hi].tagName.slice(1), 10) || 2;
-      var inVp = hRect.bottom >= 0 && hRect.top <= vh;
+      var inVp = hRect.width > 0 && hRect.height > 0 && hRect.bottom > 0 && hRect.top < vh && hRect.right > 0 && hRect.left < vw;
       headingNodes.push({
         level: lvl,
         text: ht,
@@ -631,6 +745,7 @@ class DomObserver {
               occluded: isOccluded(el, rawRect, doc, entry.offsetX, entry.offsetY),
               state: readStateFlags(el),
               deep: entry.deep,
+              frameId: entry.frameId || '',
               left: Math.round(rect.left),
               top: Math.round(rect.top),
               right: Math.round(rect.right),
@@ -858,6 +973,11 @@ class DomObserver {
       docHeight: Math.round(docH),
       viewportWidth: Math.round(vw),
       viewportHeight: Math.round(vh),
+      dpr: Math.round(dpr * 100) / 100,
+      vvOffsetX: Math.round(vvOffsetX * 10) / 10,
+      vvOffsetY: Math.round(vvOffsetY * 10) / 10,
+      vvScale: Math.round(vvScale * 1000) / 1000,
+      iframes: iframes,
       text: rawText,
       headings: headings,
       headingNodes: headingNodes,
@@ -870,7 +990,7 @@ class DomObserver {
       offscreenLinks: offscreenLinks
     });
   } catch (e) {
-    return JSON.stringify({ url: location.href || '', title: document.title || '', readyState: '', text: '', headings: [], headingNodes: [], overlays: [], overlayInfos: [], validationErrors: [], hasCanvas: false, scrollContainers: [], elements: [], offscreenLinks: [] });
+    return JSON.stringify({ url: location.href || '', title: document.title || '', readyState: '', iframes: [], text: '', headings: [], headingNodes: [], overlays: [], overlayInfos: [], validationErrors: [], hasCanvas: false, scrollContainers: [], elements: [], offscreenLinks: [] });
   }
 })();
 """
