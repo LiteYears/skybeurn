@@ -50,6 +50,7 @@ class AiProviderClient(
         ledger: de.baumann.browser.ai.model.TaskExecutionLedger? = null,
         budgetSummary: String? = null,
         forceToolChoice: Boolean = false,
+        compactMode: Boolean = false,
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -65,14 +66,17 @@ class AiProviderClient(
                 visitedUrls = visitedUrls,
                 structuredState = structuredState,
                 ledger = ledger,
-                budgetSummary = budgetSummary
+                budgetSummary = budgetSummary,
+                compactMode = compactMode
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
             val profile = resolveModelProfile(config.baseUrl, config.model)
-            var includeScreenshot = screenshotDataUrl != null && config.enableVisionGrounding
+            var includeScreenshot = screenshotDataUrl != null && config.enableVisionGrounding && !compactMode
             var useRequiredToolChoice = forceToolChoice && profile.supportsRequiredToolChoiceWithThinking
-            var disableThinkingForTurn = forceToolChoice && !profile.supportsRequiredToolChoiceWithThinking && profile.supportsThinkingToggle
+            var disableThinkingForTurn = (forceToolChoice || compactMode) &&
+                !profile.supportsRequiredToolChoiceWithThinking &&
+                profile.supportsThinkingToggle
             var omitToolChoice = false
             val attemptedFingerprints = mutableSetOf<String>()
             var attempt = 0
@@ -263,7 +267,7 @@ class AiProviderClient(
             modelLow.matches(Regex(".*\\bo[134](?:-|$).*"))
         // DeepSeek / reasoning models on NVIDIA NIM reject tool_choice="required" while thinking mode is active.
         val supportsRequiredWithThinking = !isDeepSeek && !(isNim && isReasoning)
-        val supportsThinkingToggle = isNim && isDeepSeek
+        val supportsThinkingToggle = isNim && (isDeepSeek || isReasoning)
         return ModelCompatibilityProfile(
             isNvidiaNim = isNim,
             isDeepSeek = isDeepSeek,
@@ -299,12 +303,18 @@ class AiProviderClient(
             }
         }
 
+        val profile = resolveModelProfile(config.baseUrl, config.model)
+        val resolvedMaxTokens = when {
+            disableThinking -> 1200
+            profile.isReasoningModel -> 2400
+            else -> 1400
+        }
         val payload = JSONObject()
             .put("model", config.model)
             .put("messages", messages)
             .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
             .put("temperature", 0.15)
-            .put("max_tokens", 1600)
+            .put("max_tokens", resolvedMaxTokens)
             .put("stream", true)
 
         if (!omitToolChoice) {

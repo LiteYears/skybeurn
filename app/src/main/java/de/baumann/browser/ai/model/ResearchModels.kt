@@ -152,7 +152,25 @@ data class VisitedSource(
     val contentInspected: Boolean = false,
     val extractionCount: Int = 0,
     val lastInspectedAt: Long = 0L,
-    val isOfficialManufacturer: Boolean = false
+    val isOfficialManufacturer: Boolean = false,
+    val blockedReason: String = "",
+    val freshnessNote: String = ""
+) {
+    val isBlocked: Boolean get() = blockedReason.isNotBlank()
+}
+
+/**
+ * Extracted evidence stored outside the planner prompt context so raw excerpts
+ * never bloat token budgets on subsequent planning turns.
+ */
+data class EvidenceRecord(
+    val id: String,
+    val sourceUrl: String,
+    val host: String,
+    val query: String = "",
+    val sectionAnchor: String = "",
+    val snippet: String = "",
+    val recordedAt: Long = System.currentTimeMillis()
 )
 
 /**
@@ -215,6 +233,7 @@ data class TaskExecutionLedger(
     val visitedSources: List<VisitedSource> = emptyList(),
     val tabSourceMap: Map<Int, String> = emptyMap(),
     val extractedFacts: List<ExtractedFact> = emptyList(),
+    val evidenceRecords: List<EvidenceRecord> = emptyList(),
     val productRecords: List<ProductRecord> = emptyList(),
     val missingInfo: List<String> = emptyList(),
     val failedOperations: List<FailedOperationRecord> = emptyList(),
@@ -227,61 +246,70 @@ data class TaskExecutionLedger(
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     val distinctHosts: Set<String>
-        get() = visitedSources.map { it.host }.filter { it.isNotBlank() }.toSet()
+        get() = visitedSources.filter { !it.isBlocked }.map { it.host }.filter { it.isNotBlank() }.toSet()
 
     val inspectedHosts: Set<String>
-        get() = visitedSources.filter { it.contentInspected }.map { it.host }.filter { it.isNotBlank() }.toSet()
+        get() = visitedSources.filter { it.contentInspected && !it.isBlocked }.map { it.host }.filter { it.isNotBlank() }.toSet()
+
+    val blockedSources: List<VisitedSource>
+        get() = visitedSources.filter { it.isBlocked }
 
     val uninspectedSources: List<VisitedSource>
-        get() = visitedSources.filter { !it.contentInspected }
+        get() = visitedSources.filter { !it.contentInspected && !it.isBlocked }
 
-    fun toPromptSummary(maxChars: Int = 2200): String {
+    fun toPromptSummary(maxChars: Int = 1400, compact: Boolean = false): String {
         val sb = StringBuilder()
         sb.appendLine("TASK EXECUTION LEDGER:")
-        if (mainObjective.isNotBlank()) {
-            sb.appendLine("  Objective: ${mainObjective.take(180)}")
+        if (!compact && mainObjective.isNotBlank()) {
+            sb.appendLine("  Objective: ${mainObjective.take(140)}")
         }
         if (isMultiSiteResearch) {
-            sb.appendLine("  Research Phase: ${researchPhase.name} (${researchPhase.label})")
+            sb.appendLine("  Phase: ${researchPhase.name} (${researchPhase.label})")
             if (completedPhases.isNotEmpty()) {
-                sb.appendLine("  Completed Phases (DO NOT revisit): ${completedPhases.joinToString(", ") { it.name }}")
+                sb.appendLine("  Done Phases: ${completedPhases.joinToString(", ") { it.name }}")
             }
-            sb.appendLine("  Distinct working hosts opened: ${distinctHosts.size} | Content inspected: ${inspectedHosts.size}")
+            val blockedPart = if (blockedSources.isNotEmpty()) " | Blocked: ${blockedSources.size}" else ""
+            sb.appendLine("  Hosts: opened=${distinctHosts.size} | inspected=${inspectedHosts.size}$blockedPart")
         }
         if (nextDirective.isNotBlank()) {
             sb.appendLine("  NEXT REQUIRED ACTION: $nextDirective")
         }
-        if (completedSubtasks.isNotEmpty()) {
-            sb.appendLine("  Completed Subtasks (DO NOT revisit): ${completedSubtasks.takeLast(8).joinToString(" | ")}")
-        }
-        val remainingSubtasks = subtasks.filter { it !in completedSubtasks }
-        if (remainingSubtasks.isNotEmpty()) {
-            sb.appendLine("  Remaining Subtasks: ${remainingSubtasks.take(6).joinToString(" | ")}")
-        }
+        val sourceLimit = if (compact) 5 else 8
         if (visitedSources.isNotEmpty()) {
             sb.appendLine("  Sources / Tabs (action=tab opened != research=content inspected):")
-            visitedSources.takeLast(8).forEach { src ->
+            visitedSources.takeLast(sourceLimit).forEach { src ->
                 val tabTag = if (src.tabIndex >= 0) "tab#${src.tabIndex}" else "no-tab"
-                val statusTag = if (src.contentInspected) "INSPECTED(${src.extractionCount}x)" else "NOT_INSPECTED"
+                val statusTag = when {
+                    src.isBlocked -> "BLOCKED:${src.blockedReason.take(24)}"
+                    src.contentInspected -> "INSPECTED(${src.extractionCount}x)"
+                    else -> "NOT_INSPECTED"
+                }
                 val officialTag = if (src.isOfficialManufacturer) " [OFFICIAL]" else ""
-                sb.appendLine("    - [$tabTag] ${src.host}$officialTag [$statusTag] ${src.url.take(80)}")
+                val staleTag = if (src.freshnessNote.isNotBlank()) " [${src.freshnessNote.take(28)}]" else ""
+                sb.appendLine("    - [$tabTag] ${src.host}$officialTag [$statusTag]$staleTag ${if (compact) "" else src.url.take(70)}".trimEnd())
             }
         }
         if (deadUrls.isNotEmpty()) {
-            sb.appendLine("  DEAD/FAILED URLs (DO NOT retry these): ${deadUrls.entries.take(8).joinToString(" | ") { "${it.key.take(70)} [${it.value.take(24)}]" }}")
+            sb.appendLine("  DEAD/FAILED URLs (DO NOT retry): ${deadUrls.entries.take(if (compact) 4 else 6).joinToString(" | ") { "${it.key.take(55)} [${it.value.take(18)}]" }}")
         }
         if (candidateUrls.isNotEmpty() && isMultiSiteResearch) {
-            sb.appendLine("  UNVISITED CANDIDATE URLs (open next distinct domain via new_tab): ${candidateUrls.take(6).joinToString(" | ") { it.take(90) }}")
+            sb.appendLine("  UNVISITED CANDIDATE URLs: ${candidateUrls.take(if (compact) 3 else 5).joinToString(" | ") { it.take(80) }}")
+        }
+        if (evidenceRecords.isNotEmpty()) {
+            val latest = evidenceRecords.last()
+            val anchorPart = if (latest.sectionAnchor.isNotBlank()) " §'${latest.sectionAnchor.take(36)}'" else ""
+            val hosts = evidenceRecords.map { it.host }.distinct().size
+            sb.appendLine("  Evidence Store (external): ${evidenceRecords.size} note(s) across $hosts host(s); latest=${latest.host}$anchorPart")
         }
         if (productRecords.isNotEmpty()) {
-            sb.appendLine("  Product Research Records (${productRecords.size}):")
-            productRecords.take(8).forEach { p ->
+            sb.appendLine("  Product Records (${productRecords.size}):")
+            productRecords.take(if (compact) 5 else 8).forEach { p ->
                 val fields = ProductRecord.REQUIRED_SPEC_FIELDS.joinToString(", ") { f ->
                     val spec = p.fieldByName(f)
                     when {
-                        spec == null || !spec.isKnown -> "$f=MISSING"
-                        spec.isVerified -> "$f=${spec.value.take(24)}[V]"
-                        else -> "$f=${spec.value.take(24)}[U]"
+                        spec == null || !spec.isKnown -> "$f=?"
+                        spec.isVerified -> "$f=${spec.value.take(18)}[V]"
+                        else -> "$f=${spec.value.take(18)}[U]"
                     }
                 }
                 sb.appendLine("    * ${p.name}: $fields")
@@ -290,12 +318,12 @@ data class TaskExecutionLedger(
         if (extractedFacts.isNotEmpty()) {
             sb.appendLine("  Verified Facts: ${extractedFacts.count { it.verificationStatus == VerificationStatus.VERIFIED }}/${extractedFacts.size}")
         }
-        if (missingInfo.isNotEmpty()) {
-            sb.appendLine("  Missing Information (search specifically for these): ${missingInfo.take(8).joinToString("; ")}")
+        if (!compact && missingInfo.isNotEmpty()) {
+            sb.appendLine("  Missing: ${missingInfo.take(6).joinToString("; ")}")
         }
         val unresolvedFailures = failedOperations.filter { !it.resolved }
         if (unresolvedFailures.isNotEmpty()) {
-            sb.appendLine("  Unresolved Failures (avoid repeating): ${unresolvedFailures.takeLast(5).joinToString(" | ") { "${it.actionName}(x${it.recoveryAttempts}): ${it.reason.take(45)}" }}")
+            sb.appendLine("  Failures: ${unresolvedFailures.takeLast(if (compact) 2 else 4).joinToString(" | ") { "${it.actionName}(x${it.recoveryAttempts}): ${it.reason.take(40)}" }}")
         }
         if (budgetCounters.activeViolations.isNotEmpty()) {
             sb.appendLine("  BUDGET ALERTS: ${budgetCounters.activeViolations.joinToString(" | ")}")

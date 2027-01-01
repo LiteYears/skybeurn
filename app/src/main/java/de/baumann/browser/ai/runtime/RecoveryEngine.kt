@@ -367,8 +367,8 @@ class RecoveryEngine(
                 shouldRefreshState = true,
                 shouldDeduplicate = true,
                 autoRecoveryAction = AgentAction.Browser(
-                    BrowserOperation.EXTRACT_CONTENT,
-                    mapOf("query" to objective.take(100))
+                    BrowserOperation.EXTRACT_PAGE_CONTENT,
+                    emptyMap()
                 ),
                 guidance = guidance,
                 traceLines = traces

@@ -8,6 +8,7 @@ import de.baumann.browser.ai.model.MessageRole
 import de.baumann.browser.ai.model.TaskStatus
 import de.baumann.browser.ai.model.VerificationStatus
 import de.baumann.browser.ai.model.BudgetCounters
+import de.baumann.browser.ai.model.EvidenceRecord
 import de.baumann.browser.ai.model.ExtractedFact
 import de.baumann.browser.ai.model.FailedOperationRecord
 import de.baumann.browser.ai.model.ProductRecord
@@ -195,6 +196,8 @@ class TaskCheckpointStore(private val storageFile: File) {
                     .put("extractionCount", src.extractionCount)
                     .put("lastInspectedAt", src.lastInspectedAt)
                     .put("isOfficialManufacturer", src.isOfficialManufacturer)
+                    .put("blockedReason", src.blockedReason)
+                    .put("freshnessNote", src.freshnessNote)
             )
         }
 
@@ -257,6 +260,20 @@ class TaskCheckpointStore(private val storageFile: File) {
         val deadUrlsObj = JSONObject()
         ledger.deadUrls.forEach { (url, reason) -> deadUrlsObj.put(url, reason) }
 
+        val evidenceArr = JSONArray()
+        ledger.evidenceRecords.forEach { ev ->
+            evidenceArr.put(
+                JSONObject()
+                    .put("id", ev.id)
+                    .put("sourceUrl", ev.sourceUrl)
+                    .put("host", ev.host)
+                    .put("query", ev.query)
+                    .put("sectionAnchor", ev.sectionAnchor)
+                    .put("snippet", ev.snippet)
+                    .put("recordedAt", ev.recordedAt)
+            )
+        }
+
         return JSONObject()
             .put("mainObjective", ledger.mainObjective)
             .put("isMultiSiteResearch", ledger.isMultiSiteResearch)
@@ -265,6 +282,7 @@ class TaskCheckpointStore(private val storageFile: File) {
             .put("visitedSources", sourcesArr)
             .put("tabSourceMap", tabMapObj)
             .put("extractedFacts", factsArr)
+            .put("evidenceRecords", evidenceArr)
             .put("productRecords", productsArr)
             .put("missingInfo", JSONArray(ledger.missingInfo))
             .put("failedOperations", failedArr)
@@ -296,7 +314,9 @@ class TaskCheckpointStore(private val storageFile: File) {
                     contentInspected = s.optBoolean("contentInspected", false),
                     extractionCount = s.optInt("extractionCount", 0),
                     lastInspectedAt = s.optLong("lastInspectedAt", 0L),
-                    isOfficialManufacturer = s.optBoolean("isOfficialManufacturer", false)
+                    isOfficialManufacturer = s.optBoolean("isOfficialManufacturer", false),
+                    blockedReason = s.optString("blockedReason"),
+                    freshnessNote = s.optString("freshnessNote")
                 )
             )
         }
@@ -390,6 +410,23 @@ class TaskCheckpointStore(private val storageFile: File) {
             du.keys().forEach { k -> deadUrls[k] = du.optString(k, "LOAD_ERROR") }
         }
 
+        val evidenceArr = obj.optJSONArray("evidenceRecords") ?: JSONArray()
+        val evidenceRecords = ArrayList<EvidenceRecord>(evidenceArr.length())
+        for (i in 0 until evidenceArr.length()) {
+            val ev = evidenceArr.optJSONObject(i) ?: continue
+            evidenceRecords.add(
+                EvidenceRecord(
+                    id = ev.optString("id"),
+                    sourceUrl = ev.optString("sourceUrl"),
+                    host = ev.optString("host"),
+                    query = ev.optString("query"),
+                    sectionAnchor = ev.optString("sectionAnchor"),
+                    snippet = ev.optString("snippet"),
+                    recordedAt = ev.optLong("recordedAt", 0L)
+                )
+            )
+        }
+
         return TaskExecutionLedger(
             mainObjective = obj.optString("mainObjective"),
             isMultiSiteResearch = obj.optBoolean("isMultiSiteResearch", false),
@@ -398,6 +435,7 @@ class TaskCheckpointStore(private val storageFile: File) {
             visitedSources = visitedSources,
             tabSourceMap = tabMap,
             extractedFacts = facts,
+            evidenceRecords = evidenceRecords,
             productRecords = products,
             missingInfo = readStringList("missingInfo"),
             failedOperations = failedOps,

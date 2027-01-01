@@ -869,21 +869,48 @@ class BrowserAutomationEngine(
     return false;
   }
 
-  // 1. Check headings hierarchy first (h1..h6)
-  var headings = document.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  function normText(s) {
+    return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+  var genericSuffix = { specs:1, specification:1, specifications:1, section:1, review:1, details:1, overview:1, price:1, info:1 };
+  var qNorm = normText(q);
+  var rawTokens = qNorm ? qNorm.split(' ').filter(function(t) { return t.length >= 2; }) : [];
+  var coreTokens = rawTokens.filter(function(t) { return !genericSuffix[t]; });
+  if (coreTokens.length === 0) coreTokens = rawTokens;
+
+  function scoreMatch(rawText, isHeading) {
+    var nl = normText(rawText);
+    if (!nl) return 0;
+    if (nl === qNorm) return isHeading ? 120 : 95;
+    if (qNorm && nl.indexOf(qNorm) === 0) return isHeading ? 105 : 85;
+    if (qNorm && nl.indexOf(qNorm) >= 0) return isHeading ? 92 : (nl.length < 120 ? 75 : 58);
+    if (coreTokens.length === 0) return 0;
+    var hits = 0;
+    for (var ti = 0; ti < coreTokens.length; ti++) {
+      if (nl.indexOf(coreTokens[ti]) >= 0) hits++;
+    }
+    var ratio = hits / coreTokens.length;
+    if (hits === coreTokens.length && coreTokens.length >= 1) return isHeading ? 88 : 68;
+    if (coreTokens.length >= 2 && ratio >= 0.66) return isHeading ? 64 : 46;
+    return 0;
+  }
+
+  // 1. Check headings hierarchy first (h1..h6, ARIA heading, summary, strong lead titles, anchored IDs)
+  var headings = document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"], summary');
   var bestHScore = 0;
   for (var hi = 0; hi < headings.length; hi++) {
     var h = headings[hi];
     var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
-    var hl = ht.toLowerCase();
-    if (!hl || hl.indexOf(q) < 0) continue;
-    var hScore = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
+    var hScore = scoreMatch(ht, true);
+    if (hScore === 0 && h.id) hScore = scoreMatch(h.id, true);
+    if (hScore === 0) continue;
     if (h.closest && h.closest('article, main')) hScore += 15;
-    if (hScore > bestHScore) { bestHScore = hScore; targetEl = h; foundText = ht.slice(0, 70); matchedTag = h.tagName.toLowerCase(); }
+    if (h.closest && h.closest('nav, footer')) hScore -= 25;
+    if (hScore > bestHScore) { bestHScore = hScore; targetEl = h; foundText = ht.slice(0, 70); matchedTag = (h.tagName || '').toLowerCase(); }
   }
 
-  // 2. Fallback to text nodes (preferring main/article over nav/footer/overlays)
-  if (!targetEl && !preferHeading) {
+  // 2. Fallback to text nodes (even when preferHeading was requested, prefer matching section body over false TARGET_NOT_FOUND)
+  if (!targetEl) {
     var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
     var node;
     var bestScore = 0;
@@ -891,11 +918,11 @@ class BrowserAutomationEngine(
       var el = node.parentElement;
       if (!el || isExcluded(el)) continue;
       var txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
-      var low = txt.toLowerCase();
-      if (!low || low.indexOf(q) < 0) continue;
-      var score = low === q ? 90 : (low.length < 120 ? 70 : 50);
+      var score = scoreMatch(txt, false);
+      if (score === 0) continue;
       if (el.closest && el.closest('article, main')) score += 20;
       if (el.closest && el.closest('nav, footer, [role="dialog"], [class*="cookie" i]')) score -= 25;
+      if (el.tagName && /^(STRONG|B|SPAN|A)$/.test(el.tagName) && txt.length < 70) score += 10;
       if (score > bestScore) { bestScore = score; targetEl = el; foundText = txt.slice(0, 70); matchedTag = (el.tagName || '').toLowerCase(); }
     }
   }
@@ -1432,6 +1459,7 @@ class BrowserAutomationEngine(
   if (!root) return JSON.stringify({ ok: false, reason: 'NO_DOCUMENT_ROOT', matchCount: 0, excerpt: '' });
 
   var nodes = root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, tr, td, blockquote');
+  var topEl = null;
   var scored = [];
   var seen = Object.create(null);
   for (var i = 0; i < nodes.length; i++) {
@@ -1455,9 +1483,29 @@ class BrowserAutomationEngine(
     var key = lower.slice(0, 140);
     if (seen[key]) continue;
     seen[key] = true;
-    scored.push({ score: score, hits: hits, tag: (el.tagName || '').toLowerCase(), sel: selectorFor(el), text: text });
+    scored.push({ score: score, hits: hits, tag: (el.tagName || '').toLowerCase(), sel: selectorFor(el), text: text, el: el });
   }
   scored.sort(function(a, b) { return b.score - a.score || b.hits - a.hits || a.text.length - b.text.length; });
+  var sectionHeading = '';
+  var sectionSelector = '';
+  if (scored.length > 0) {
+    topEl = scored[0].el;
+    if (topEl && topEl.tagName && /^H[1-6]$/i.test(topEl.tagName)) {
+      sectionHeading = scored[0].text.slice(0, 80);
+      sectionSelector = scored[0].sel;
+    } else if (topEl) {
+      var allHeadings = root.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]');
+      for (var hi = allHeadings.length - 1; hi >= 0; hi--) {
+        var hh = allHeadings[hi];
+        if (isNoise(hh)) continue;
+        if (hh.compareDocumentPosition && (hh.compareDocumentPosition(topEl) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+          sectionHeading = (hh.innerText || hh.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          sectionSelector = selectorFor(hh);
+          break;
+        }
+      }
+    }
+  }
   var picked = scored.slice(0, maxM);
   var out = [];
   var total = 0;
@@ -1477,6 +1525,8 @@ class BrowserAutomationEngine(
     charCount: excerpt.length,
     totalChars: excerpt.length,
     topSelector: picked.length > 0 ? picked[0].sel : '',
+    sectionHeading: sectionHeading,
+    sectionSelector: sectionSelector,
     excerpt: excerpt
   });
 })();
@@ -1487,6 +1537,8 @@ class BrowserAutomationEngine(
         val excerpt = res?.optString("excerpt", "").orEmpty()
         val charCount = res?.optInt("charCount", excerpt.length) ?: 0
         val topSelector = res?.optString("topSelector", "").orEmpty()
+        val sectionHeading = res?.optString("sectionHeading", "").orEmpty()
+        val sectionSelector = res?.optString("sectionSelector", "").orEmpty()
         if (!ok || excerpt.isBlank()) {
             return ActionResult.Failed("NO_DOCUMENT_MATCH: No content matched keywords [${keywords.joinToString(", ")}] in document")
         }
@@ -1494,9 +1546,11 @@ class BrowserAutomationEngine(
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
         val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+        researchOrchestrator?.recordEvidence(url, cleanQuery, sectionHeading, excerpt)
         val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        val anchorNote = if (sectionHeading.isNotBlank()) " [Section: '$sectionHeading']" else ""
         return ActionResult.Success(
-            summary = "Found $matchCount matching blocks ($charCount chars) for [${keywords.take(5).joinToString(", ")}]$dupNote: ${excerpt.take(180)}",
+            summary = "Found $matchCount matching blocks ($charCount chars)$anchorNote for [${keywords.take(5).joinToString(", ")}]$dupNote: ${excerpt.take(180)}",
             data = mapOf(
                 "scope" to "search",
                 "foundTarget" to "true",
@@ -1504,6 +1558,8 @@ class BrowserAutomationEngine(
                 "charCount" to charCount.toString(),
                 "totalChars" to charCount.toString(),
                 "selector" to topSelector,
+                "sectionHeading" to sectionHeading,
+                "sectionSelector" to sectionSelector,
                 "keywords" to keywords.joinToString(","),
                 "duplicate" to isDup.toString(),
                 "excerpt" to excerpt
@@ -1763,6 +1819,7 @@ class BrowserAutomationEngine(
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
         val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+        researchOrchestrator?.recordEvidence(url, cleanQuery, targetHeading, excerpt)
 
         val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
         val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
@@ -1919,6 +1976,7 @@ class BrowserAutomationEngine(
         val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
         val isDup = researchOrchestrator?.recordExtractionAttempt(url, "page:$safeOffset", excerpt) == true
         researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+        researchOrchestrator?.recordEvidence(url, "page:$safeOffset", title, excerpt)
         val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
         val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
         return ActionResult.Success(

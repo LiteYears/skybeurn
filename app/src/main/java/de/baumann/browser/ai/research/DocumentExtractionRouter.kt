@@ -168,6 +168,47 @@ object DocumentExtractionRouter {
             .take(18)
     }
 
+    /**
+     * Detects when a task prompt / mission instruction (e.g. "Compare the best Android
+     * smartphones under $300 across 4 websites and create a report") is mistakenly
+     * passed as a webpage extraction or heading query.
+     */
+    fun isTaskInstructionQuery(rawQuery: String, mainObjective: String = ""): Boolean {
+        val q = rawQuery.trim().lowercase()
+        if (q.isEmpty()) return false
+        val instructionPhrases = listOf(
+            "across 4", "four websites", "4 websites", "distinct websites", "distinct sources",
+            "multiple websites", "separate tabs", "comparison report", "create a report",
+            "produce a report", "write a report", "verify against", "official manufacturer",
+            "manufacturer product page", "do not stop", "make sure to", "your task",
+            "step by step", "in your final", "complete_task", "research the"
+        )
+        if (instructionPhrases.any { q.contains(it) }) return true
+
+        if (mainObjective.isNotBlank()) {
+            val objClean = mainObjective.trim().lowercase()
+            if (q == objClean || (q.length >= 28 && objClean.contains(q))) return true
+            val qTokens = extractKeywords(q).toSet()
+            val oTokens = extractKeywords(objClean).toSet()
+            if (qTokens.size >= 4 && oTokens.isNotEmpty()) {
+                val overlap = qTokens.intersect(oTokens).size.toDouble() / qTokens.size.toDouble()
+                if (overlap >= 0.78 && qTokens.size >= (oTokens.size * 0.6).coerceAtLeast(4.0)) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns a clean, short spec-search query when recovering from a task-instruction query,
+     * or empty string to indicate main article extraction (EXTRACT_PAGE_CONTENT).
+     */
+    fun deriveSafeFallbackQuery(mainObjective: String): String {
+        val lower = mainObjective.lowercase()
+        val isProductResearch = listOf("smartphone", "phone", "laptop", "tablet", "specs", "specification", "compare", "battery", "processor")
+            .count { lower.contains(it) } >= 2
+        return if (isProductResearch) "price processor ram storage battery display" else ""
+    }
+
     private fun hasMultipleClauses(text: String): Boolean {
         val sepCount = text.count { it == ',' || it == ';' || it == '|' || it == '\n' }
         return sepCount >= 2 || (text.contains(',') && text.split(',').count { it.trim().isNotEmpty() } >= 2)

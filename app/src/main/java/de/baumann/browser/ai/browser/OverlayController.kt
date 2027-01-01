@@ -205,15 +205,12 @@ class OverlayController {
         if (EscalationStrategy.DIRECT_DOM_EXTRACTION !in testedStrategies) {
             traces += "[INSPECT] Overlay has no remaining dismissal control; extracting underlying DOM content."
             traces += "[ACTION] Extract underlying page content directly."
-            val args = buildMap {
-                if (requestedGoal.isNotBlank()) put("query", requestedGoal.take(120))
-            }
             return OverlayResolutionPlan(
                 overlay = overlay,
                 strategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
-                action = AgentAction.Browser(BrowserOperation.EXTRACT_CONTENT, args),
+                action = AgentAction.Browser(BrowserOperation.EXTRACT_PAGE_CONTENT, emptyMap()),
                 traceLines = traces,
-                explanation = "Overlay could not be dismissed; switching to direct DOM extraction."
+                explanation = "Overlay could not be dismissed; switching to direct article extraction."
             )
         }
 

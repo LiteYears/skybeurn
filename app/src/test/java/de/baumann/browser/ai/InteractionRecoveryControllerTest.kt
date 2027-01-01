@@ -377,7 +377,7 @@ class InteractionRecoveryControllerTest {
         // Exhaust Visual -> Escape was already tested, so jumps straight to DIRECT_DOM_EXTRACTION!
         val d4 = engine.evaluateAndRecord(d3.autoRecoveryAction!!, "Read specs", clickRes, snap, snap, clickVerify)
         assertEquals(EscalationStrategy.DIRECT_DOM_EXTRACTION, d4.recommendedStrategy)
-        assertEquals(BrowserOperation.EXTRACT_CONTENT, d4.autoRecoveryAction?.operation)
+        assertEquals(BrowserOperation.EXTRACT_PAGE_CONTENT, d4.autoRecoveryAction?.operation)
 
         // Exhaust Extraction -> ALTERNATIVE_SOURCE and pauses cleanly as BLOCKED
         val d5 = engine.evaluateAndRecord(d4.autoRecoveryAction!!, "Read specs", ActionResult.Failed("empty"), snap, snap, VerificationResult(false, "extract", "empty", 0.8f))

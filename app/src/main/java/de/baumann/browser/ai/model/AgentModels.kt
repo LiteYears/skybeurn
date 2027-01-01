@@ -526,27 +526,29 @@ data class StructuredTaskState(
     val traceLines: List<String> = emptyList(),
     val recoveryState: RecoveryState = RecoveryState.NORMAL
 ) {
-    fun toPromptBlock(): String {
+    fun toPromptBlock(includeObjective: Boolean = true, compact: Boolean = false): String {
         val sb = StringBuilder()
-        sb.appendLine("STRUCTURED TASK STATE [${recoveryState.name}]:")
-        sb.appendLine("  Objective: $currentObjective")
-        if (lastVerifiedState.isNotBlank()) {
-            sb.appendLine("  Last verified state: $lastVerifiedState")
+        sb.appendLine("RECOVERY STATE [${recoveryState.name}]:")
+        if (includeObjective && currentObjective.isNotBlank()) {
+            sb.appendLine("  Objective: ${currentObjective.take(120)}")
+        }
+        if (!compact && lastVerifiedState.isNotBlank()) {
+            sb.appendLine("  Last verified: $lastVerifiedState")
         }
         if (currentBlockers.isNotEmpty()) {
-            sb.appendLine("  Current blockers: ${currentBlockers.joinToString("; ")}")
+            sb.appendLine("  Blockers: ${currentBlockers.take(if (compact) 2 else 3).joinToString("; ")}")
         }
         if (testedStrategies.isNotEmpty()) {
-            sb.appendLine("  Already tested on this state (DO NOT repeat): ${testedStrategies.joinToString(", ")}")
+            sb.appendLine("  Tested (skip): ${testedStrategies.joinToString(", ")}")
         }
         if (availableRecoveryStrategies.isNotEmpty()) {
-            sb.appendLine("  Available recovery strategies: ${availableRecoveryStrategies.joinToString(" -> ") { "${it.rank}:${it.name}" }}")
+            sb.appendLine("  Next recovery: ${availableRecoveryStrategies.take(3).joinToString(" -> ") { "${it.rank}:${it.name}" }}")
         }
-        if (completedActions.isNotEmpty()) {
-            sb.appendLine("  Completed: ${completedActions.takeLast(5).joinToString(" | ")}")
+        if (!compact && completedActions.isNotEmpty()) {
+            sb.appendLine("  Done: ${completedActions.takeLast(3).joinToString(" | ")}")
         }
         if (failedActions.isNotEmpty()) {
-            sb.appendLine("  Failed (avoid repeating): ${failedActions.takeLast(5).joinToString(" | ")}")
+            sb.appendLine("  Failed (avoid): ${failedActions.takeLast(if (compact) 2 else 4).joinToString(" | ")}")
         }
         return sb.toString().trim()
     }

@@ -441,6 +441,9 @@ class AgentTaskRunner(private val appContext: Context) {
             var consecutivePlanErrorCount = 0
             var nudgeWarning: String? = null
             var nextForceToolChoice = false
+            var compactRetryMode = false
+            var consecutiveTruncations = 0
+            var lastFailedScrollTarget = ""
             val visitedUrls = mutableListOf<String>()
             val retryBackoffsMs = longArrayOf(900L, 1800L, 3000L)
 
@@ -578,12 +581,14 @@ class AgentTaskRunner(private val appContext: Context) {
                             ledger = researchOrchestrator.ledger,
                             budgetSummary = budgetTracker.formatSummary(),
                             forceToolChoice = nextForceToolChoice,
+                            compactMode = compactRetryMode,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
                         )
                         _uiState.update { it.copy(streamingThought = "") }
                         nextForceToolChoice = false
+                        compactRetryMode = false
 
                         if (turnResult.isFailure) {
                             // Strict planner/executor ownership: cancel any pending recovery action on planner failure.
@@ -681,8 +686,28 @@ class AgentTaskRunner(private val appContext: Context) {
                                 continue
                             }
                             if (turn.wasTruncated) {
-                                log("WARN", "StallGuard", "Planner response hit token limit before emitting tool call (not counted as stall)")
-                                nudgeWarning = "Your previous response was cut off before calling a tool. Keep reasoning to 1 short sentence and invoke ONE tool immediately."
+                                consecutiveTruncations++
+                                val phaseLabel = researchOrchestrator.ledger.researchPhase.name
+                                if (consecutiveTruncations >= 3) {
+                                    val paused = task.copy(
+                                        status = TaskStatus.PAUSED,
+                                        lastError = "Paused after 3 consecutive token-limit truncations (phase $phaseLabel preserved).",
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                    updateTask(paused)
+                                    addMessage(
+                                        ChatMessage(
+                                            role = MessageRole.SYSTEM,
+                                            text = "Paused to preserve research progress ($phaseLabel, ${researchOrchestrator.ledger.inspectedHosts.size} inspected source(s)). Model hit its token limit 3 times in a row — tap Resume or pick a larger-output/non-thinking model."
+                                        )
+                                    )
+                                    if (config.showLiveCursor) cursorController?.setStatusLabel("Token limit")
+                                    updateNotification(paused, actionLabel = "Paused: token limit ($phaseLabel)")
+                                    return@launch
+                                }
+                                log("WARN", "StallGuard", "Planner response hit token limit (#$consecutiveTruncations, phase=$phaseLabel preserved); retrying in compact non-thinking mode")
+                                nudgeWarning = "Previous turn hit token limit (phase=$phaseLabel preserved). Respond with ZERO extra prose and call ONE tool immediately."
+                                compactRetryMode = true
                                 nextForceToolChoice = true
                                 delay(250L)
                                 continue
@@ -727,6 +752,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             }
                         } else {
                             recoveryEngine.onToolInvoked()
+                            consecutiveTruncations = 0
                             nudgeWarning = null
                             // Deduplicate identical failed actions or blocked scroll targets on an unchanged browser state.
                             if (recoveryEngine.isDuplicateFailedAction(turn.action, beforeSnap) ||
@@ -781,20 +807,44 @@ class AgentTaskRunner(private val appContext: Context) {
                         }
                     }
 
-                    // Hard-block repeated/near-duplicate extractions on already-inspected non-official sources
-                    // while distinct multi-site source coverage is still incomplete.
-                    if (plannedAction is AgentAction.Browser &&
+                    // Rewrite mistaken task-instruction extraction queries into safe article/spec extraction.
+                    val effectiveAction: AgentAction = if (plannedAction is AgentAction.Browser &&
                         plannedAction.operation in setOf(
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_CONTENT,
+                            de.baumann.browser.ai.BrowserOperation.EXTRACT_SECTION,
+                            de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT,
+                            de.baumann.browser.ai.BrowserOperation.FIND_HEADING
+                        )
+                    ) {
+                        val rawQ = plannedAction.arguments["query"]
+                            ?: plannedAction.arguments["heading"]
+                            ?: plannedAction.arguments["section"]
+                            ?: ""
+                        if (de.baumann.browser.ai.research.DocumentExtractionRouter.isTaskInstructionQuery(rawQ, task.goal)) {
+                            val safeQuery = de.baumann.browser.ai.research.DocumentExtractionRouter.deriveSafeFallbackQuery(task.goal)
+                            log("WARN", "QueryGuard", "Rewrote task-instruction extraction query to ${if (safeQuery.isBlank()) "extract_page_content" else "find_in_document('$safeQuery')"}")
+                            if (safeQuery.isBlank()) {
+                                AgentAction.Browser(de.baumann.browser.ai.BrowserOperation.EXTRACT_PAGE_CONTENT, emptyMap())
+                            } else {
+                                AgentAction.Browser(de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT, mapOf("query" to safeQuery))
+                            }
+                        } else plannedAction
+                    } else plannedAction
+
+                    // Hard-block repeated/near-duplicate extractions on already-inspected non-official sources
+                    // or blocked sources while distinct multi-site source coverage is still incomplete.
+                    if (effectiveAction is AgentAction.Browser &&
+                        effectiveAction.operation in setOf(
                             de.baumann.browser.ai.BrowserOperation.EXTRACT_CONTENT,
                             de.baumann.browser.ai.BrowserOperation.EXTRACT_PAGE_CONTENT,
                             de.baumann.browser.ai.BrowserOperation.EXTRACT_SECTION,
                             de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT
                         )
                     ) {
-                        val queryArg = plannedAction.arguments["query"]
-                            ?: plannedAction.arguments["heading"]
-                            ?: plannedAction.arguments["section"]
-                            ?: "page:${plannedAction.arguments["offset"] ?: "0"}"
+                        val queryArg = effectiveAction.arguments["query"]
+                            ?: effectiveAction.arguments["heading"]
+                            ?: effectiveAction.arguments["section"]
+                            ?: "page:${effectiveAction.arguments["offset"] ?: "0"}"
                         val gate = researchOrchestrator.checkExtractionAllowed(beforeSnap.url, queryArg)
                         if (!gate.allowed) {
                             nudgeWarning = "SOURCE DIVERSITY GATE: ${gate.reason} NEXT: ${gate.recommendedAction}"
@@ -805,8 +855,9 @@ class AgentTaskRunner(private val appContext: Context) {
                         }
                     }
 
+                    val actionToRun = effectiveAction
                     // Enforce execution budgets before dispatching any browser action.
-                    val budgetCheck = budgetTracker.checkBeforeAction(plannedAction)
+                    val budgetCheck = budgetTracker.checkBeforeAction(actionToRun)
                     if (!budgetCheck.allowed) {
                         researchOrchestrator.updateBudgetCounters(budgetTracker.snapshot())
                         log("WARN", "Budget", budgetCheck.message)
@@ -828,37 +879,37 @@ class AgentTaskRunner(private val appContext: Context) {
                         continue
                     }
 
-                    if (plannedAction is AgentAction.Browser) {
+                    if (actionToRun is AgentAction.Browser) {
                         recoveryEngine.onBrowserOperationActive()
                     }
 
                     task = task.copy(status = TaskStatus.RUNNING, updatedAt = System.currentTimeMillis())
                     updateTask(task)
-                    updateNotification(task, actionLabel = describeAction(plannedAction))
+                    updateNotification(task, actionLabel = describeAction(actionToRun))
 
-                    val isConfirmed = plannedAction is AgentAction.Device && approvedActionOnce == plannedAction
+                    val isConfirmed = actionToRun is AgentAction.Device && approvedActionOnce == actionToRun
                     if (isConfirmed) approvedActionOnce = null
 
                     val startedMs = System.currentTimeMillis()
                     var attempt = 0
                     var finalResult: ActionResult
                     var afterSnap: DomSnapshot = beforeSnap
-                    var verification = verifier.verify(plannedAction, ActionResult.Failed("Not run"), beforeSnap, beforeSnap)
+                    var verification = verifier.verify(actionToRun, ActionResult.Failed("Not run"), beforeSnap, beforeSnap)
 
                     while (true) {
-                        finalResult = activeRouter.execute(plannedAction, userConfirmed = isConfirmed)
-                        if (finalResult is ActionResult.NeedsUserConfirmation && plannedAction is AgentAction.Device) {
+                        finalResult = activeRouter.execute(actionToRun, userConfirmed = isConfirmed)
+                        if (finalResult is ActionResult.NeedsUserConfirmation && actionToRun is AgentAction.Device) {
                             val pending = PendingApproval(
                                 stepIndex = stepIndex,
-                                action = plannedAction,
+                                action = actionToRun,
                                 reason = "Local safety policy requires explicit approval.",
-                                riskSummary = DeviceCapabilityPolicy.riskDescription(plannedAction)
+                                riskSummary = DeviceCapabilityPolicy.riskDescription(actionToRun)
                             )
                             val waiting = task.copy(status = TaskStatus.AWAITING_APPROVAL, updatedAt = System.currentTimeMillis())
                             updateTask(waiting)
                             _uiState.update { it.copy(pendingApproval = pending) }
-                            log("WARN", "Policy", "Awaiting confirmation for ${plannedAction.capability}")
-                            updateNotification(waiting, actionLabel = "Approval needed: ${plannedAction.capability}")
+                            log("WARN", "Policy", "Awaiting confirmation for ${actionToRun.capability}")
+                            updateNotification(waiting, actionLabel = "Approval needed: ${actionToRun.capability}")
                             return@launch
                         }
                         if (finalResult is ActionResult.NeedsShizukuPermission) {
@@ -883,7 +934,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             force = true
                         )
                         afterSnap = postState.snapshot
-                        verification = verifier.verify(plannedAction, finalResult, beforeSnap, afterSnap)
+                        verification = verifier.verify(actionToRun, finalResult, beforeSnap, afterSnap)
 
                         val canRetrySame = !verification.passed &&
                             verification.retryable &&
@@ -908,22 +959,37 @@ class AgentTaskRunner(private val appContext: Context) {
                         is ActionResult.Success -> finalResult.data["productive"]?.toBooleanStrictOrNull() ?: true
                         else -> false
                     }
-                    budgetTracker.recordAfterAction(plannedAction, verification, afterSnap.url, waitProductive)
+                    budgetTracker.recordAfterAction(actionToRun, verification, afterSnap.url, waitProductive)
                     researchOrchestrator.updateBudgetCounters(budgetTracker.snapshot())
-                    val actionSig = RecoveryEngine.signatureOf(plannedAction).key
+                    val actionSig = RecoveryEngine.signatureOf(actionToRun).key
                     if (verification.passed) {
                         researchOrchestrator.markOperationResolved(actionSig)
                     } else {
                         researchOrchestrator.recordFailedOperation(
                             actionSignature = actionSig,
-                            actionName = describeActionName(plannedAction),
+                            actionName = describeActionName(actionToRun),
                             reason = verification.actual.ifBlank { "Verification failed" }
                         )
                     }
 
+                    // Track scroll -> find_in_document -> section heading handoff
+                    if (actionToRun is AgentAction.Browser && actionToRun.operation == de.baumann.browser.ai.BrowserOperation.SCROLL && !verification.passed) {
+                        lastFailedScrollTarget = (actionToRun.arguments["heading"] ?: actionToRun.arguments["targetText"]).orEmpty()
+                    } else if (actionToRun is AgentAction.Browser &&
+                        actionToRun.operation == de.baumann.browser.ai.BrowserOperation.FIND_IN_DOCUMENT &&
+                        verification.passed &&
+                        finalResult is ActionResult.Success
+                    ) {
+                        val anchorHeading = finalResult.data["sectionHeading"].orEmpty()
+                        if (anchorHeading.isNotBlank() && lastFailedScrollTarget.isNotBlank()) {
+                            nudgeWarning = "MATCHED SECTION ANCHOR: '$anchorHeading' found for '$lastFailedScrollTarget'. Jump directly via `scroll(heading='$anchorHeading')` or `extract_section(heading='$anchorHeading')`."
+                            lastFailedScrollTarget = ""
+                        }
+                    }
+
                     // Run intelligent recovery engine over the verified observe -> act -> verify record
                     val recovery = recoveryEngine.evaluateAndRecord(
-                        action = plannedAction,
+                        action = actionToRun,
                         objective = task.goal,
                         result = finalResult,
                         before = beforeSnap,
@@ -941,6 +1007,26 @@ class AgentTaskRunner(private val appContext: Context) {
                         }
                     }
 
+                    // Detect undismissible full-screen blocking iframe/overlay during multi-site research
+                    // and pivot cleanly to the next working domain instead of halting the whole task.
+                    val hasBlockingIframe = afterSnap.overlayInfos.any { ov ->
+                        ov.viewportCoverage >= 0.70f && ov.blocksCenter &&
+                            (ov.containerSelector.contains("iframe", ignoreCase = true) ||
+                                ov.kind == de.baumann.browser.ai.model.OverlayKind.PAYWALL ||
+                                ov.bestControl == null)
+                    }
+                    val shouldAutoSkipBlockedSource = researchOrchestrator.ledger.isMultiSiteResearch &&
+                        afterSnap.url.isNotBlank() &&
+                        !researchOrchestrator.isSearchEngineUrl(afterSnap.url) &&
+                        ((recovery.shouldPauseAsBlocked && recovery.recommendedStrategy == de.baumann.browser.ai.model.EscalationStrategy.ALTERNATIVE_SOURCE) ||
+                            (hasBlockingIframe && recovery.recommendedStrategy == de.baumann.browser.ai.model.EscalationStrategy.ALTERNATIVE_SOURCE))
+                    if (shouldAutoSkipBlockedSource) {
+                        researchOrchestrator.recordSourceBlocked(afterSnap.url, "BLOCKED_OVERLAY_IFRAME")
+                        val nextHint = researchOrchestrator.nextRequiredSourceAction()
+                        nudgeWarning = "BLOCKED SOURCE SKIPPED: '${afterSnap.url}' is blocked by an undismissible overlay/iframe. $nextHint"
+                        log("WARN", "SourceGuard", "Marked blocked overlay/iframe source and pivoted: ${afterSnap.url}")
+                    }
+
                     val durationMs = System.currentTimeMillis() - startedMs
                     val resultSummary = when (finalResult) {
                         is ActionResult.Success -> finalResult.summary
@@ -952,15 +1038,15 @@ class AgentTaskRunner(private val appContext: Context) {
 
                     val step = AgentStep(
                         index = stepIndex,
-                        surface = when (plannedAction) {
+                        surface = when (actionToRun) {
                             is AgentAction.Browser -> ActionSurface.BROWSER
                             is AgentAction.Device -> ActionSurface.DEVICE
                         },
-                        actionName = describeActionName(plannedAction),
+                        actionName = describeActionName(actionToRun),
                         arguments = ActionArgumentValidator.redactSensitiveArgs(
-                            when (plannedAction) {
-                                is AgentAction.Browser -> plannedAction.arguments
-                                is AgentAction.Device -> plannedAction.arguments
+                            when (actionToRun) {
+                                is AgentAction.Browser -> actionToRun.arguments
+                                is AgentAction.Device -> actionToRun.arguments
                             }
                         ),
                         thought = stepThought,
@@ -999,7 +1085,7 @@ class AgentTaskRunner(private val appContext: Context) {
                         "#${step.index} ${step.actionName} -> $resultSummary [${verification.status}]"
                     )
 
-                    if (recovery.shouldPauseAsBlocked && !pausedFlag) {
+                    if (recovery.shouldPauseAsBlocked && !shouldAutoSkipBlockedSource && !pausedFlag) {
                         val blocked = task.copy(
                             status = TaskStatus.PAUSED,
                             lastError = recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." },

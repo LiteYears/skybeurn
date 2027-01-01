@@ -1,5 +1,6 @@
 package de.baumann.browser.ai.research
 
+import de.baumann.browser.ai.model.EvidenceRecord
 import de.baumann.browser.ai.model.ExtractedFact
 import de.baumann.browser.ai.model.FailedOperationRecord
 import de.baumann.browser.ai.model.ProductRecord
@@ -98,6 +99,7 @@ class ResearchOrchestrator(
         }
 
         val existingIdx = ledger.visitedSources.indexOfFirst { it.url == url || (it.host == host && it.tabIndex == tabIndex && tabIndex >= 0) }
+        val freshnessNote = detectFreshnessMismatch(ledger.mainObjective, url, title)
         val updatedSources = ledger.visitedSources.toMutableList()
         if (existingIdx >= 0) {
             val prev = updatedSources[existingIdx]
@@ -105,7 +107,8 @@ class ResearchOrchestrator(
                 url = url,
                 title = title.ifBlank { prev.title },
                 tabIndex = if (tabIndex >= 0) tabIndex else prev.tabIndex,
-                isOfficialManufacturer = prev.isOfficialManufacturer || isOfficialHost(host)
+                isOfficialManufacturer = prev.isOfficialManufacturer || isOfficialHost(host),
+                freshnessNote = freshnessNote.ifBlank { prev.freshnessNote }
             )
         } else {
             updatedSources.add(
@@ -116,7 +119,8 @@ class ResearchOrchestrator(
                     tabIndex = tabIndex,
                     contentInspected = false,
                     extractionCount = 0,
-                    isOfficialManufacturer = isOfficialHost(host)
+                    isOfficialManufacturer = isOfficialHost(host),
+                    freshnessNote = freshnessNote
                 )
             )
         }
@@ -151,6 +155,74 @@ class ResearchOrchestrator(
     fun isDeadUrl(url: String): Boolean {
         val key = normalizeUrlKey(url)
         return key.isNotBlank() && key in ledger.deadUrls
+    }
+
+    /**
+     * Marks a source as blocked (e.g. full-screen iframe paywall/consent wall) so it
+     * never counts as inspected and is skipped in favor of untouched candidate domains.
+     */
+    fun recordSourceBlocked(url: String, reason: String) {
+        val host = extractHost(url)
+        val key = normalizeUrlKey(url)
+        if (host.isBlank() || isSearchEngineUrl(url, host)) return
+        val cleanReason = reason.take(60).ifBlank { "BLOCKED_OVERLAY" }
+        val updatedSources = ledger.visitedSources.toMutableList()
+        val idx = updatedSources.indexOfFirst { normalizeUrlKey(it.url) == key || it.host == host }
+        if (idx >= 0) {
+            val prev = updatedSources[idx]
+            updatedSources[idx] = prev.copy(
+                blockedReason = cleanReason,
+                contentInspected = false
+            )
+        } else {
+            updatedSources.add(
+                VisitedSource(
+                    url = url,
+                    host = host,
+                    contentInspected = false,
+                    blockedReason = cleanReason,
+                    isOfficialManufacturer = isOfficialHost(host)
+                )
+            )
+        }
+        val nextCandidates = ledger.candidateUrls.filterNot { extractHost(it) == host }
+        ledger = ledger.copy(
+            visitedSources = updatedSources,
+            candidateUrls = nextCandidates,
+            updatedAt = clock()
+        )
+        recomputePhase()
+        refreshNextDirective()
+    }
+
+    /**
+     * Stores extracted evidence outside the planner prompt context (metadata-only summary is shown in ledger).
+     */
+    fun recordEvidence(
+        url: String,
+        query: String = "",
+        sectionAnchor: String = "",
+        snippet: String
+    ) {
+        val host = extractHost(url)
+        val cleanSnippet = snippet.replace(Regex("\\s+"), " ").trim().take(400)
+        if (host.isBlank() || cleanSnippet.isBlank() || isSearchEngineUrl(url, host)) return
+        val current = ledger.evidenceRecords.toMutableList()
+        val duplicate = current.any { it.host == host && it.snippet.take(120).equals(cleanSnippet.take(120), ignoreCase = true) }
+        if (duplicate) return
+        current.add(
+            EvidenceRecord(
+                id = UUID.randomUUID().toString().take(8),
+                sourceUrl = url.trim(),
+                host = host,
+                query = query.trim().take(80),
+                sectionAnchor = sectionAnchor.trim().take(80),
+                snippet = cleanSnippet,
+                recordedAt = clock()
+            )
+        )
+        while (current.size > 24) current.removeAt(0)
+        ledger = ledger.copy(evidenceRecords = current, updatedAt = clock())
     }
 
     fun harvestCandidateUrls(rawUrls: List<String>) {
@@ -193,6 +265,13 @@ class ResearchOrchestrator(
         }
         val dupCount = duplicateExtractionsByHost[host] ?: 0
         val src = ledger.visitedSources.firstOrNull { it.host == host }
+        if (src != null && src.isBlocked) {
+            return ExtractionGateDecision(
+                allowed = false,
+                reason = "Source '$host' is blocked (${src.blockedReason}). Skip it and inspect another working domain.",
+                recommendedAction = nextRequiredSourceAction()
+            )
+        }
         val needsMoreHosts = ledger.isMultiSiteResearch && ledger.inspectedHosts.size < minDistinctSources
 
         if (needsMoreHosts && src != null && src.contentInspected && !src.isOfficialManufacturer) {
@@ -476,7 +555,14 @@ class ResearchOrchestrator(
         val sb = StringBuilder()
         sb.appendLine("# Research Comparison Report")
         sb.appendLine("Objective: ${ledger.mainObjective}")
-        sb.appendLine("Distinct Sources Opened: ${ledger.distinctHosts.size} | Inspected: ${ledger.inspectedHosts.size}")
+        sb.appendLine("Distinct Sources Opened: ${ledger.distinctHosts.size} | Inspected: ${ledger.inspectedHosts.size} | Blocked: ${ledger.blockedSources.size}")
+        if (ledger.blockedSources.isNotEmpty()) {
+            sb.appendLine("Blocked Sources (excluded): ${ledger.blockedSources.joinToString(", ") { "${it.host} (${it.blockedReason})" }}")
+        }
+        val staleSources = ledger.visitedSources.filter { it.freshnessNote.isNotBlank() }
+        if (staleSources.isNotEmpty()) {
+            sb.appendLine("Freshness Warnings: ${staleSources.joinToString("; ") { "${it.host}: ${it.freshnessNote}" }}")
+        }
         sb.appendLine()
         if (ledger.productRecords.isEmpty()) {
             sb.appendLine("No structured product records collected.")
@@ -620,12 +706,15 @@ class ResearchOrchestrator(
             return "Switch to tab #${uninspectedOpen.tabIndex} (${uninspectedOpen.host}) and run find_in_document or extract_page_content."
         }
         if (ledger.inspectedHosts.size < minDistinctSources) {
-            val nextCandidate = ledger.candidateUrls.firstOrNull { !isDeadUrl(it) && extractHost(it) !in ledger.distinctHosts }
+            val blockedHosts = ledger.blockedSources.map { it.host }.toSet()
+            val nextCandidate = ledger.candidateUrls.firstOrNull {
+                !isDeadUrl(it) && extractHost(it) !in ledger.distinctHosts && extractHost(it) !in blockedHosts
+            }
             if (nextCandidate != null) {
                 val nextHost = extractHost(nextCandidate)
                 return "OPEN new_tab('$nextCandidate') to inspect untouched domain '$nextHost' (${ledger.inspectedHosts.size}/$minDistinctSources inspected)."
             }
-            return "Search for alternative working websites (have ${ledger.inspectedHosts.size}/$minDistinctSources inspected; exclude ${ledger.deadUrls.size} dead URL(s) and already-inspected hosts)."
+            return "Search for alternative working websites (have ${ledger.inspectedHosts.size}/$minDistinctSources inspected; skip ${ledger.deadUrls.size} dead & ${blockedHosts.size} blocked source(s))."
         }
         val gapQueries = buildMissingFieldQueries()
         if (gapQueries.isNotEmpty()) {
@@ -636,6 +725,16 @@ class ResearchOrchestrator(
             return "Verify ${unverified.name} field(s) [${unverified.unverifiedFields().joinToString(", ")}] against an official manufacturer page with matching evidence text."
         }
         return "Call get_research_status and complete_task with the final comparison report."
+    }
+
+    private fun detectFreshnessMismatch(objective: String, url: String, title: String): String {
+        val goalYears = YEAR_REGEX.findAll(objective).mapNotNull { it.value.toIntOrNull() }.toSet()
+        val targetYear = goalYears.maxOrNull() ?: return ""
+        val combined = "$title $url"
+        val sourceYears = YEAR_REGEX.findAll(combined).mapNotNull { it.value.toIntOrNull() }.toSet()
+        if (sourceYears.isEmpty() || targetYear in sourceYears) return ""
+        val newestSourceYear = sourceYears.filter { it < targetYear }.maxOrNull() ?: return ""
+        return "STALE_YEAR:$newestSourceYear vs $targetYear"
     }
 
     private fun refreshNextDirective() {
@@ -681,6 +780,8 @@ class ResearchOrchestrator(
     }
 
     companion object {
+        private val YEAR_REGEX = Regex("""\b(202[0-9]|203[0-5])\b""")
+
         fun isMultiSiteResearchGoal(goal: String): Boolean {
             val lower = goal.lowercase()
             val researchSignals = listOf("compare", "comparison", "best ", "research", "multiple", "sources", "websites", "specs", "specifications", "under $", "under £", "under €")
