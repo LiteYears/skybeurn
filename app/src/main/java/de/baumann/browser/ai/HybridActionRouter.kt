@@ -66,7 +66,9 @@ enum class BrowserOperation {
     CLICK_ELEMENT,
     CLICK_AT,
     FILL_FIELD,
+    SELECT_OPTION,
     PRESS_ENTER,
+    PRESS_KEY,
     SCROLL,
     GO_BACK,
     GO_FORWARD,
@@ -206,11 +208,37 @@ object ActionArgumentValidator {
                     "fill_field requires a text argument"
                 } else null
             }
+            BrowserOperation.SELECT_OPTION -> {
+                val hasId = action.arguments["elementId"]?.toIntOrNull() != null
+                val hasSelector = !action.arguments["selector"].isNullOrBlank()
+                val hasLabel = !action.arguments["label"].isNullOrBlank()
+                val value = action.arguments["value"]?.trim().orEmpty()
+                if (!hasId && !hasSelector && !hasLabel) {
+                    "select_option requires an elementId, selector, or label"
+                } else if (value.isEmpty()) {
+                    "select_option requires a non-empty value"
+                } else null
+            }
+            BrowserOperation.PRESS_KEY -> {
+                val key = action.arguments["key"]?.trim().orEmpty()
+                val allowedKeys = setOf(
+                    "Enter", "Escape", "Tab", "Backspace", "ArrowDown", "ArrowUp",
+                    "ArrowLeft", "ArrowRight", "Space"
+                )
+                if (key.isEmpty() || allowedKeys.none { it.equals(key, ignoreCase = true) }) {
+                    "press_key must be one of: ${allowedKeys.joinToString(", ")}"
+                } else null
+            }
             BrowserOperation.SCROLL -> {
                 val dir = action.arguments["direction"]?.lowercase() ?: "down"
-                if (dir !in setOf("up", "down", "top", "bottom")) {
-                    "scroll direction must be one of: up, down, top, bottom"
-                } else null
+                if (dir !in setOf("up", "down", "top", "bottom", "left", "right")) {
+                    "scroll direction must be one of: up, down, top, bottom, left, right"
+                } else {
+                    val containerStr = action.arguments["containerId"]
+                    if (containerStr != null && (containerStr.toIntOrNull() == null || containerStr.toInt() < 0)) {
+                        "containerId must be a non-negative integer"
+                    } else null
+                }
             }
             BrowserOperation.SWITCH_TAB, BrowserOperation.CLOSE_TAB -> {
                 val indexStr = action.arguments["index"]

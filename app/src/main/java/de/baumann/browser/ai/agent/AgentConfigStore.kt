@@ -27,7 +27,13 @@ class AgentConfigStore(context: Context) {
             enableVisionGrounding = prefs.getBoolean(KEY_ENABLE_VISION, false),
             enableOcrGrounding = prefs.getBoolean(KEY_ENABLE_OCR, true),
             showLiveCursor = prefs.getBoolean(KEY_SHOW_CURSOR, true),
-            autoPeekBrowser = prefs.getBoolean(KEY_AUTO_PEEK, true)
+            autoPeekBrowser = prefs.getBoolean(KEY_AUTO_PEEK, true),
+            typingSpeed = runCatching {
+                de.baumann.browser.ai.model.TypingSpeed.valueOf(
+                    prefs.getString(KEY_TYPING_SPEED, de.baumann.browser.ai.model.TypingSpeed.NATURAL.name)
+                        ?: de.baumann.browser.ai.model.TypingSpeed.NATURAL.name
+                )
+            }.getOrDefault(de.baumann.browser.ai.model.TypingSpeed.NATURAL)
         )
     }
 
@@ -45,6 +51,7 @@ class AgentConfigStore(context: Context) {
             .putBoolean(KEY_ENABLE_OCR, config.enableOcrGrounding)
             .putBoolean(KEY_SHOW_CURSOR, config.showLiveCursor)
             .putBoolean(KEY_AUTO_PEEK, config.autoPeekBrowser)
+            .putString(KEY_TYPING_SPEED, config.typingSpeed.name)
             .apply()
     }
 
@@ -62,5 +69,6 @@ class AgentConfigStore(context: Context) {
         private const val KEY_ENABLE_OCR = "enable_ocr"
         private const val KEY_SHOW_CURSOR = "show_live_cursor"
         private const val KEY_AUTO_PEEK = "auto_peek_browser"
+        private const val KEY_TYPING_SPEED = "typing_speed"
     }
 }

@@ -125,7 +125,8 @@ class AgentTaskRunner(private val appContext: Context) {
             visionEngine = visionEngine,
             ocrEngine = ocrEngine,
             cursorProvider = { cursorController },
-            isCursorEnabled = { _uiState.value.config.showLiveCursor }
+            isCursorEnabled = { _uiState.value.config.showLiveCursor },
+            typingSpeedProvider = { _uiState.value.config.typingSpeed }
         )
         val deviceExecutor = ShizukuDeviceAgent(appContext, shizukuConnection)
         router = HybridActionRouter(shizukuConnection, browserExecutor, deviceExecutor)
@@ -414,7 +415,11 @@ class AgentTaskRunner(private val appContext: Context) {
             var consecutivePlanErrorCount = 0
             var consecutiveNoToolCount = 0
             var nudgeWarning: String? = null
-            val retryBackoffsMs = longArrayOf(1500L, 3000L, 5000L)
+            var cachedAfterSnap: DomSnapshot? = null
+            var lastOcrKey = ""
+            var cachedOcrRegions: List<de.baumann.browser.ai.model.OcrRegion> = emptyList()
+            val visitedUrls = mutableListOf<String>()
+            val retryBackoffsMs = longArrayOf(900L, 1800L, 3000L)
 
             try {
                 while (!pausedFlag && (task.maxSteps <= 0 || task.steps.size < task.maxSteps)) {
@@ -427,19 +432,37 @@ class AgentTaskRunner(private val appContext: Context) {
                     updateNotification(task)
 
                     val stepIndex = task.steps.size + 1
-                    val rawSnap = domObserver.observe(activeBridge.activeWebView())
+                    val nowMs = System.currentTimeMillis()
+                    // Reuse fresh post-action DOM snapshot instead of forcing a duplicate JS round-trip every turn.
+                    val rawSnap = cachedAfterSnap
+                        ?.takeIf { (nowMs - it.capturedAt) < 1200L }
+                        ?: domObserver.observe(activeBridge.activeWebView())
+                    cachedAfterSnap = null
+
                     val prevStep = task.steps.lastOrNull()
                     val shouldRunOcr = config.enableOcrGrounding && (
-                        rawSnap.elements.size < 12 ||
+                        rawSnap.elements.size < 10 ||
                         rawSnap.hasCanvas ||
                         rawSnap.overlays.isNotEmpty() ||
                         (prevStep != null && prevStep.verificationStatus != VerificationStatus.VERIFIED)
                     )
+                    val ocrKey = "${rawSnap.url}|${rawSnap.scrollY / 80}|${rawSnap.overlays.size}"
                     val beforeSnap = if (shouldRunOcr) {
-                        val regions = ocrEngine.scanViewport(activeBridge.activeWebView())
+                        val regions = if (ocrKey == lastOcrKey && cachedOcrRegions.isNotEmpty()) {
+                            cachedOcrRegions
+                        } else {
+                            val scanned = ocrEngine.scanViewport(activeBridge.activeWebView())
+                            lastOcrKey = ocrKey
+                            cachedOcrRegions = scanned
+                            scanned
+                        }
                         rawSnap.copy(ocrRegions = regions)
                     } else {
                         rawSnap
+                    }
+                    if (beforeSnap.url.isNotBlank() && visitedUrls.lastOrNull() != beforeSnap.url) {
+                        visitedUrls.add(beforeSnap.url)
+                        while (visitedUrls.size > 10) visitedUrls.removeAt(0)
                     }
                     task = task.copy(activeUrl = beforeSnap.url, activeTitle = beforeSnap.title)
 
@@ -504,6 +527,8 @@ class AgentTaskRunner(private val appContext: Context) {
                             shizukuStatus = getShizukuStatusLabel(),
                             screenshotDataUrl = screenshotUrl,
                             loopWarning = loopWarning,
+                            planNotes = task.planNotes,
+                            visitedUrls = visitedUrls,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
@@ -703,12 +728,21 @@ class AgentTaskRunner(private val appContext: Context) {
                         retryAttempt = attempt
                     )
 
+                    val updatedPlan = stepThought
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .takeIf { it.length >= 12 }
+                        ?.take(320)
+                        ?: task.planNotes
+
                     task = task.copy(
                         steps = task.steps + step,
                         activeUrl = afterSnap.url,
                         activeTitle = afterSnap.title,
+                        planNotes = updatedPlan,
                         updatedAt = System.currentTimeMillis()
                     )
+                    cachedAfterSnap = afterSnap
                     updateTask(task)
                     addMessage(
                         ChatMessage(
@@ -724,7 +758,7 @@ class AgentTaskRunner(private val appContext: Context) {
                     )
 
                     if (pausedFlag) break
-                    delay(250L)
+                    delay(60L)
                 }
 
                 if (pausedFlag) {
@@ -832,15 +866,24 @@ class AgentTaskRunner(private val appContext: Context) {
         val allScrolls = tail.size >= 2 && tail.all { it.actionName == "SCROLL" }
         if (allScrolls) {
             return "You called SCROLL ${tail.size} times in a row without clicking or navigating! " +
-                "STOP scrolling. Instead: (1) check the [OFFSCREEN] navigation links and call `navigate` directly to a relevant href (e.g. /join, /signup, /login), " +
-                "(2) click a visible `menu-button` / `icon-button` to open the mobile menu, or (3) call `ask_user`."
+                "STOP scrolling blindly. Check `Scrollable containers` ([SCROLL-ID]) to see if you scrolled the wrong region, " +
+                "use `scroll(targetText=...)`, jump directly to an `[OFFSCREEN]` href, open a mobile menu, or call `ask_user`."
         }
         val lastTwo = steps.takeLast(2)
         if (lastTwo.size == 2 &&
             lastTwo[0].actionName == lastTwo[1].actionName &&
             lastTwo[0].arguments == lastTwo[1].arguments
         ) {
-            return "You just repeated `${lastTwo[1].actionName}` with identical arguments. Try a different element, URL, or call `ask_user`."
+            val hint = when (lastTwo[1].actionName) {
+                "CLICK_ELEMENT" -> "Try `click_at(x, y)`, dismiss any active overlay with `press_key(key=\"Escape\")`, or scroll the container first."
+                "FILL_FIELD" -> "Check `FORM VALIDATION MESSAGES` or try a different field/selector."
+                else -> "Try a different element, URL, strategy, or call `ask_user`."
+            }
+            return "You just repeated `${lastTwo[1].actionName}` with identical arguments. $hint"
+        }
+        val lastThree = steps.takeLast(3)
+        if (lastThree.size == 3 && lastThree.all { it.verificationStatus == VerificationStatus.FAILED }) {
+            return "The last 3 actions failed verification. Step back, re-check overlays/scrollable containers/validation messages, and switch approach."
         }
         return null
     }

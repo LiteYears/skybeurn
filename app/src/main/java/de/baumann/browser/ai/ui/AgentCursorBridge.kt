@@ -87,12 +87,32 @@ class AgentCursorBridge(
         cursorView.playClickRipple(anchorX = tx, anchorY = ty)
     }
 
+    override suspend fun tapAtNormalized(
+        normX: Float,
+        normY: Float,
+        label: String,
+        bounds: RectF?
+    ) {
+        val (tx, ty, mappedBounds) = resolveGeometry(normX, normY, bounds) ?: return
+        cursorView.moveTo(
+            targetX = tx,
+            targetY = ty,
+            label = label,
+            targetBounds = mappedBounds
+        )
+        cursorView.triggerClickRipple(anchorX = tx, anchorY = ty)
+    }
+
     override suspend fun playScroll(direction: String) {
         cursorView.playScrollGesture(direction)
     }
 
     override fun setStatusLabel(label: String) {
         cursorView.updateLabel(label)
+    }
+
+    override fun setTypingIndicator(active: Boolean, label: String) {
+        cursorView.setTypingState(active, label)
     }
 
     override fun hide(immediately: Boolean) {

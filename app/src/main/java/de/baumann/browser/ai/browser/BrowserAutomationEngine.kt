@@ -9,6 +9,7 @@ import de.baumann.browser.ai.ActionResult
 import de.baumann.browser.ai.AgentAction
 import de.baumann.browser.ai.BrowserActionExecutor
 import de.baumann.browser.ai.BrowserOperation
+import de.baumann.browser.ai.model.TypingSpeed
 import de.baumann.browser.ai.ui.CursorController
 import de.baumann.browser.ai.vision.VisionEngine
 import de.baumann.browser.ai.vision.VisionOcrEngine
@@ -16,17 +17,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlin.random.Random
 
 /**
  * Executes typed, validated browser operations on the active WebView while driving
- * the human-like animated AI cursor across target elements and smooth scrolls.
+ * the refined, low-latency AI cursor across target elements and smooth nested scrolls.
  *
- * Accuracy upgrades:
- * - `click_element` supports elementId, CSS selector, OR fuzzy visible text fallback.
- * - `click_element` performs `elementFromPoint` hit-testing and reports covering overlays.
- * - `click_at` dispatches real Android MotionEvent taps + DOM click synthesis for OCR/canvas UIs.
- * - `fill_field` supports `label` fallback and optional `submit=true` to save a turn.
- * - `ocr_screen` scans the viewport with on-device ML Kit OCR.
+ * Key capabilities:
+ * - Shadow DOM & same-origin iframe piercing via `window.__skyElements` cache.
+ * - Smart scroll-into-view only when a target is outside the comfortable visible band.
+ * - Full pointer/mouse/touch event sequences + elementFromPoint occlusion checks.
+ * - Human-like character-by-character typing with configurable [TypingSpeed],
+ *   focus/clear/input events, contenteditable support, and live validation readback.
+ * - Precision scrolling across window, nested modal/container scrollers, and horizontal axes.
+ * - `select_option` and `press_key` for dropdowns, dialogs, and keyboard-first flows.
  */
 class BrowserAutomationEngine(
     private val tabBridge: BrowserTabBridge,
@@ -34,7 +38,8 @@ class BrowserAutomationEngine(
     private val visionEngine: VisionEngine = VisionEngine(),
     private val ocrEngine: VisionOcrEngine = VisionOcrEngine(),
     private val cursorProvider: () -> CursorController? = { null },
-    private val isCursorEnabled: () -> Boolean = { true }
+    private val isCursorEnabled: () -> Boolean = { true },
+    private val typingSpeedProvider: () -> TypingSpeed = { TypingSpeed.NATURAL }
 ) : BrowserActionExecutor {
 
     override suspend fun execute(action: AgentAction.Browser): ActionResult {
@@ -60,10 +65,29 @@ class BrowserAutomationEngine(
                 labelMatch = action.arguments["label"],
                 text = action.arguments["text"].orEmpty(),
                 submit = action.arguments["submit"]?.toBooleanStrictOrNull() ?: false,
+                clearFirst = action.arguments["clearFirst"]?.toBooleanStrictOrNull() ?: true,
+                cursor = cursor
+            )
+            BrowserOperation.SELECT_OPTION -> selectOption(
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                selector = action.arguments["selector"],
+                labelMatch = action.arguments["label"],
+                value = action.arguments["value"].orEmpty(),
                 cursor = cursor
             )
             BrowserOperation.PRESS_ENTER -> pressEnter(action.arguments["elementId"]?.toIntOrNull(), cursor)
-            BrowserOperation.SCROLL -> scroll(action.arguments["direction"] ?: "down", cursor)
+            BrowserOperation.PRESS_KEY -> pressKey(
+                key = action.arguments["key"].orEmpty().ifBlank { "Enter" },
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                cursor = cursor
+            )
+            BrowserOperation.SCROLL -> scroll(
+                direction = action.arguments["direction"] ?: "down",
+                containerId = action.arguments["containerId"]?.toIntOrNull(),
+                amount = action.arguments["amount"] ?: "medium",
+                targetText = action.arguments["targetText"],
+                cursor = cursor
+            )
             BrowserOperation.GO_BACK -> historyAction(forward = false, cursor = cursor)
             BrowserOperation.GO_FORWARD -> historyAction(forward = true, cursor = cursor)
             BrowserOperation.RELOAD -> reload(cursor)
@@ -73,7 +97,7 @@ class BrowserAutomationEngine(
             BrowserOperation.LIST_TABS -> listTabs()
             BrowserOperation.CAPTURE_SCREENSHOT -> captureScreenshot()
             BrowserOperation.OCR_SCREEN -> ocrScreen(cursor)
-            BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 800L)
+            BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 600L)
         }
     }
 
@@ -81,11 +105,15 @@ class BrowserAutomationEngine(
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
         val target = ActionArgumentValidator.normalizeHttpUrl(rawUrl)
-        cursor?.moveToNormalized(0.5f, 0.25f, label = "Opening ${target.removePrefix("https://").removePrefix("http://").take(22)}")
+        cursor?.moveToNormalized(
+            0.5f,
+            0.18f,
+            label = "Opening ${target.removePrefix("https://").removePrefix("http://").take(20)}"
+        )
         withContext(Dispatchers.Main.immediate) {
             webView.loadUrl(target)
         }
-        waitForPageSettle(webView, maxWaitMs = 6000L)
+        waitForPageSettle(webView, maxWaitMs = 5200L)
         val afterUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val afterTitle = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
         return ActionResult.Success(
@@ -97,10 +125,10 @@ class BrowserAutomationEngine(
     private suspend fun readPage(cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.moveToNormalized(0.5f, 0.35f, label = "Scanning page…")
+        cursor?.moveToNormalized(0.5f, 0.32f, label = "Scanning page…")
         val snap = domObserver.observe(webView)
         return ActionResult.Success(
-            summary = "Read page '${snap.title.ifBlank { snap.url }}' (${snap.elements.size} visible, ${snap.headings.size} headings, ${snap.overlays.size} overlays)",
+            summary = "Read '${snap.title.ifBlank { snap.url }}' (${snap.elements.size} elements, ${snap.scrollContainers.size} scrollers, ${snap.overlays.size} overlays)",
             data = mapOf(
                 "url" to snap.url,
                 "title" to snap.title,
@@ -122,13 +150,18 @@ class BrowserAutomationEngine(
         val locateScript = buildTargetScript(elementId, selector, textMatch) + """
   if (!el) return JSON.stringify({ ok: false, reason: 'Element not found' });
   try {
-    el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
     var rect = el.getBoundingClientRect();
     var vw = window.innerWidth || document.documentElement.clientWidth || 1;
     var vh = window.innerHeight || document.documentElement.clientHeight || 1;
-    var label = (el.getAttribute('aria-label') || el.innerText || el.value || el.tagName || 'element').replace(/\s+/g, ' ').trim().slice(0, 40);
+    var needsScroll = rect.top < vh * 0.10 || rect.bottom > vh * 0.90 || rect.left < 0 || rect.right > vw;
+    if (needsScroll) {
+      el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      rect = el.getBoundingClientRect();
+    }
+    var label = (el.getAttribute('aria-label') || el.innerText || el.value || el.tagName || 'element').replace(/\s+/g, ' ').trim().slice(0, 36);
     return JSON.stringify({
       ok: true,
+      needsScroll: needsScroll,
       label: label,
       left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
       vw: vw, vh: vh
@@ -143,32 +176,46 @@ class BrowserAutomationEngine(
             return ActionResult.Failed(located?.optString("reason") ?: "Element not found")
         }
 
-        // Wait briefly for smooth scroll to settle, then re-measure accurate coords.
-        delay(200L)
-        val remeasured = evalJson(webView, buildMeasureScript(elementId, selector, textMatch)) ?: located
-        val (nx, ny, bounds) = computeNormalizedCoords(webView, remeasured)
-        val lbl = remeasured.optString("label", located.optString("label", "element"))
-        cursor?.clickAtNormalized(nx, ny, label = "Clicking $lbl", bounds = bounds)
+        // Only wait when we actually scrolled; re-measure immediately for pixel-accurate targeting.
+        val finalLoc = if (located.optBoolean("needsScroll", false)) {
+            delay(70L)
+            evalJson(webView, buildMeasureScript(elementId, selector, textMatch)) ?: located
+        } else {
+            located
+        }
+
+        val (nx, ny, bounds) = computeNormalizedCoords(webView, finalLoc)
+        val lbl = finalLoc.optString("label", located.optString("label", "element"))
+        cursor?.tapAtNormalized(nx, ny, label = "Tap ${lbl.take(18)}", bounds = bounds)
 
         val clickScript = buildTargetScript(elementId, selector, textMatch) + """
   if (!el) return JSON.stringify({ ok: false, reason: 'Element disappeared before click' });
   try {
     var rect = el.getBoundingClientRect();
-    var cx = Math.max(1, Math.min((window.innerWidth || 1) - 1, (rect.left + rect.right) / 2));
-    var cy = Math.max(1, Math.min((window.innerHeight || 1) - 1, (rect.top + rect.bottom) / 2));
-    var hit = document.elementFromPoint(cx, cy);
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 1;
+    var cx = Math.max(1, Math.min(vw - 1, (Math.max(0, rect.left) + Math.min(vw, rect.right)) / 2));
+    var cy = Math.max(1, Math.min(vh - 1, (Math.max(0, rect.top) + Math.min(vh, rect.bottom)) / 2));
+    var doc = el.ownerDocument || document;
+    var hit = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
     var coveredBy = '';
     if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-      coveredBy = (hit.getAttribute('aria-label') || hit.innerText || hit.tagName || 'overlay').replace(/\s+/g, ' ').trim().slice(0, 50);
+      if (!(hit.tagName === 'LABEL' && el.id && hit.getAttribute('for') === el.id)) {
+        coveredBy = (hit.getAttribute('aria-label') || hit.innerText || hit.tagName || 'overlay').replace(/\s+/g, ' ').trim().slice(0, 50);
+      }
     }
     var tag = el.tagName ? el.tagName.toLowerCase() : '';
     var label = (el.getAttribute('aria-label') || el.innerText || el.value || tag).replace(/\s+/g, ' ').trim().slice(0, 60);
-    if (el.focus) el.focus();
-    var evOpts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window };
-    el.dispatchEvent(new PointerEvent('pointerdown', evOpts));
-    el.dispatchEvent(new MouseEvent('mousedown', evOpts));
-    el.dispatchEvent(new PointerEvent('pointerup', evOpts));
-    el.dispatchEvent(new MouseEvent('mouseup', evOpts));
+    if (el.focus) { try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); } }
+    var pOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, view: window };
+    var mOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, view: window };
+    el.dispatchEvent(new PointerEvent('pointerover', pOpts));
+    el.dispatchEvent(new PointerEvent('pointerdown', pOpts));
+    el.dispatchEvent(new MouseEvent('mousedown', mOpts));
+    var upOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0, view: window };
+    var muOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 0, view: window };
+    el.dispatchEvent(new PointerEvent('pointerup', upOpts));
+    el.dispatchEvent(new MouseEvent('mouseup', muOpts));
     el.click();
     return JSON.stringify({ ok: true, label: label, tag: tag, coveredBy: coveredBy });
   } catch (e) {
@@ -178,12 +225,12 @@ class BrowserAutomationEngine(
 """
         val res = evalJson(webView, clickScript)
         return if (res?.optBoolean("ok") == true) {
-            delay(500L)
-            waitForPageSettle(webView, maxWaitMs = 2600L)
+            delay(180L)
+            waitForPageSettle(webView, maxWaitMs = 2200L)
             val label = res.optString("label", "element")
             val coveredBy = res.optString("coveredBy", "")
             val summary = if (coveredBy.isNotEmpty()) {
-                "Clicked '$label' (note: visually covered by '$coveredBy' — consider dismissing overlay if nothing changed)"
+                "Clicked '$label' (covered by '$coveredBy' — dismiss overlay if unchanged)"
             } else {
                 "Clicked '$label'"
             }
@@ -206,10 +253,9 @@ class BrowserAutomationEngine(
             ?: return ActionResult.Failed("No active browser tab")
         val cx = normX.coerceIn(0f, 1f)
         val cy = normY.coerceIn(0f, 1f)
-        val displayLabel = label.ifBlank { "($cx, $cy)" }
-        cursor?.clickAtNormalized(cx, cy, label = "Tap $displayLabel")
+        val displayLabel = label.ifBlank { "(${"%.2f".format(cx)}, ${"%.2f".format(cy)})" }
+        cursor?.tapAtNormalized(cx, cy, label = "Tap ${displayLabel.take(18)}")
 
-        // 1. Dispatch real Android MotionEvent touch tap onto WebView (works for canvas, iframes, native inputs).
         withContext(Dispatchers.Main.immediate) {
             val px = cx * webView.width.toFloat()
             val py = cy * webView.height.toFloat()
@@ -217,7 +263,7 @@ class BrowserAutomationEngine(
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0).apply {
                 source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             }
-            val up = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, px, py, 0).apply {
+            val up = MotionEvent.obtain(downTime, downTime + 38L, MotionEvent.ACTION_UP, px, py, 0).apply {
                 source = android.view.InputDevice.SOURCE_TOUCHSCREEN
             }
             webView.dispatchTouchEvent(down)
@@ -226,7 +272,6 @@ class BrowserAutomationEngine(
             up.recycle()
         }
 
-        // 2. Query DOM at that coordinate so we can report what was tapped.
         val probeScript = """
 (function() {
   var vw = window.innerWidth || 1;
@@ -238,8 +283,8 @@ class BrowserAutomationEngine(
 })();
 """
         val probed = evalJson(webView, probeScript)
-        delay(500L)
-        waitForPageSettle(webView, maxWaitMs = 2400L)
+        delay(160L)
+        waitForPageSettle(webView, maxWaitMs = 2000L)
         val hitLabel = probed?.optString("hit").orEmpty().ifBlank { displayLabel }
         return ActionResult.Success(
             summary = "Tapped '$hitLabel' at (${"%.2f".format(cx)}, ${"%.2f".format(cy)})",
@@ -253,52 +298,332 @@ class BrowserAutomationEngine(
         labelMatch: String?,
         text: String,
         submit: Boolean,
+        clearFirst: Boolean,
         cursor: CursorController?
     ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        val speed = typingSpeedProvider()
 
+        // 1. Focus target field, scroll into view if needed, and determine sensitivity & label.
+        val focusScript = buildTargetScript(elementId, selector, labelMatch) + """
+  if (!el) return JSON.stringify({ ok: false, reason: 'Input field not found' });
+  try {
+    var rect = el.getBoundingClientRect();
+    var vw = window.innerWidth || 1;
+    var vh = window.innerHeight || 1;
+    if (rect.top < vh * 0.12 || rect.bottom > vh * 0.85) {
+      el.scrollIntoView({ behavior: 'auto', block: 'center' });
+      rect = el.getBoundingClientRect();
+    }
+    var tag = (el.tagName || '').toLowerCase();
+    var type = (el.getAttribute('type') || '').toLowerCase();
+    var isSensitive = type === 'password' || ((el.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0) || /(password|passwd|otp|pin|cvv)/.test((el.getAttribute('name') || '').toLowerCase());
+    var label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || tag).replace(/\s+/g, ' ').trim().slice(0, 40);
+    window.__skyTypingTarget = el;
+    if (el.focus) { try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); } }
+    el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    el.dispatchEvent(new Event('focus', { bubbles: false }));
+    return JSON.stringify({
+      ok: true, tag: tag, sensitive: isSensitive, label: label,
+      editable: !!el.isContentEditable,
+      left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom,
+      vw: vw, vh: vh
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, reason: String(e) });
+  }
+})();
+"""
+        val focused = evalJson(webView, focusScript)
+        if (focused?.optBoolean("ok") != true) {
+            return ActionResult.Failed(focused?.optString("reason") ?: "Input field not found")
+        }
+
+        val isSensitive = focused.optBoolean("sensitive", false)
+        val fieldLabel = focused.optString("label", "field")
+        val (nx, ny, bounds) = computeNormalizedCoords(webView, focused)
+        val bubbleLabel = if (isSensitive) "Typing secret…" else "Typing into ${fieldLabel.take(16)}"
+
+        if (cursor != null) {
+            cursor.tapAtNormalized(nx, ny, label = bubbleLabel, bounds = bounds)
+            cursor.setTypingIndicator(true, bubbleLabel)
+        }
+
+        // 2. Clear existing value naturally when requested.
+        if (clearFirst) {
+            val clearJs = """
+(function() {
+  var el = window.__skyTypingTarget;
+  if (!el) return JSON.stringify({ ok: false });
+  if (el.isContentEditable) {
+    try {
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('delete', false, null);
+    } catch (_) { el.textContent = ''; }
+  } else {
+    var tag = (el.tagName || '').toLowerCase();
+    var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (setter && setter.set) setter.set.call(el, '');
+    else el.value = '';
+  }
+  el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true }));
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+  el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true }));
+  return JSON.stringify({ ok: true });
+})();
+"""
+            evalJson(webView, clearJs)
+        }
+
+        // 3. Human-like character-by-character typing (with safe chunking for long blobs or INSTANT mode).
+        val useInstant = speed == TypingSpeed.INSTANT || text.isEmpty()
+        if (useInstant) {
+            val q = JSONObject.quote(text)
+            evalJson(webView, buildInsertChunkScript(q))
+        } else {
+            val maxCharByChar = 110
+            val chunkSize = if (text.length > maxCharByChar) (text.length / 45).coerceAtLeast(3) else 1
+            var idx = 0
+            while (idx < text.length) {
+                val end = (idx + chunkSize).coerceAtMost(text.length)
+                val piece = text.substring(idx, end)
+                val quotedPiece = JSONObject.quote(piece)
+                evalJson(webView, buildInsertChunkScript(quotedPiece))
+                if (end < text.length) {
+                    val lastChar = piece.last()
+                    val baseDelay = Random.nextLong(speed.minCharDelayMs, speed.maxCharDelayMs + 1)
+                    val extra = when {
+                        lastChar == ' ' -> Random.nextLong(0L, speed.spacePauseBonusMs + 1)
+                        lastChar in charArrayOf('.', ',', '!', '?', ';', ':', '@', '-', '/') ->
+                            Random.nextLong(0L, speed.punctuationPauseBonusMs + 1)
+                        else -> 0L
+                    }
+                    delay(baseDelay + extra)
+                }
+                idx = end
+            }
+        }
+
+        cursor?.setTypingIndicator(false)
+
+        // 4. Fire change event, check DOM match & dynamic form validation, optionally submit.
+        val expectedQuoted = JSONObject.quote(text)
+        val finishScript = """
+(function() {
+  var el = window.__skyTypingTarget;
+  if (!el) return JSON.stringify({ ok: false, reason: 'Field lost during typing' });
+  var expected = $expectedQuoted;
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  var currentVal = el.isContentEditable ? (el.textContent || '') : (el.value || '');
+  var matched = ${if (clearFirst) "currentVal === expected" else "currentVal.indexOf(expected) >= 0"};
+  var validationError = '';
+  try {
+    if (el.getAttribute('aria-invalid') === 'true' || (el.willValidate && el.checkValidity && !el.checkValidity())) {
+      validationError = (el.validationMessage || 'Invalid value').slice(0, 100);
+    }
+  } catch (_) {}
+  if (!validationError && el.form) {
+    try {
+      var errNode = el.form.querySelector('[role="alert"], .error, .invalid-feedback');
+      if (errNode && errNode.offsetParent !== null) {
+        var et = (errNode.innerText || '').replace(/\s+/g, ' ').trim();
+        if (et) validationError = et.slice(0, 100);
+      }
+    } catch (_) {}
+  }
+  var submitted = false;
+  if (${if (submit) "true" else "false"}) {
+    var evOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
+    el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
+    el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
+    if (el.form) {
+      if (typeof el.form.requestSubmit === 'function') {
+        try { el.form.requestSubmit(); } catch (_) { el.form.submit(); }
+      } else {
+        el.form.submit();
+      }
+    }
+    submitted = true;
+  }
+  window.__skyTypingTarget = null;
+  return JSON.stringify({ ok: true, matched: matched, validationError: validationError, submitted: submitted });
+})();
+"""
+        val res = evalJson(webView, finishScript)
+        return if (res?.optBoolean("ok") == true) {
+            if (submit) {
+                delay(260L)
+                waitForPageSettle(webView, maxWaitMs = 3000L)
+            }
+            val matched = res.optBoolean("matched", false)
+            val validationErr = res.optString("validationError", "")
+            val submitted = res.optBoolean("submitted", false)
+            val shown = if (isSensitive) "••••••" else text.take(40)
+            val suffix = buildString {
+                if (submitted) append(" & submitted")
+                if (validationErr.isNotBlank()) append(" [validation: $validationErr]")
+            }
+            ActionResult.Success(
+                summary = "Typed '$shown' into '$fieldLabel'$suffix",
+                data = mapOf(
+                    "label" to fieldLabel,
+                    "valueMatched" to matched.toString(),
+                    "sensitive" to isSensitive.toString(),
+                    "submitted" to submitted.toString(),
+                    "validationError" to validationErr
+                )
+            )
+        } else {
+            ActionResult.Failed(res?.optString("reason") ?: "Could not complete typing")
+        }
+    }
+
+    private fun buildInsertChunkScript(quotedChunk: String): String = """
+(function() {
+  var el = window.__skyTypingTarget;
+  if (!el) return JSON.stringify({ ok: false });
+  var ch = $quotedChunk;
+  var keyName = ch.length === 1 ? ch : 'Process';
+  var keyCode = ch.length === 1 ? ch.charCodeAt(0) : 229;
+  var kOpts = { key: keyName, keyCode: keyCode, which: keyCode, bubbles: true, cancelable: true };
+  el.dispatchEvent(new KeyboardEvent('keydown', kOpts));
+  el.dispatchEvent(new KeyboardEvent('keypress', kOpts));
+  try {
+    el.dispatchEvent(new InputEvent('beforeinput', { data: ch, inputType: 'insertText', bubbles: true, cancelable: true }));
+  } catch (_) {}
+  if (el.isContentEditable) {
+    var okExec = false;
+    try { okExec = document.execCommand('insertText', false, ch); } catch (_) {}
+    if (!okExec) el.textContent = (el.textContent || '') + ch;
+  } else {
+    var tag = (el.tagName || '').toLowerCase();
+    var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+    var nextVal = (el.value || '') + ch;
+    if (setter && setter.set) setter.set.call(el, nextVal);
+    else el.value = nextVal;
+  }
+  try {
+    el.dispatchEvent(new InputEvent('input', { data: ch, inputType: 'insertText', bubbles: true }));
+  } catch (_) {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  el.dispatchEvent(new KeyboardEvent('keyup', kOpts));
+  return JSON.stringify({ ok: true });
+})();
+"""
+
+    private suspend fun selectOption(
+        elementId: Int?,
+        selector: String?,
+        labelMatch: String?,
+        value: String,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
         val located = evalJson(webView, buildMeasureScript(elementId, selector, labelMatch))
         if (located?.optBoolean("ok") == true && cursor != null) {
             val (nx, ny, bounds) = computeNormalizedCoords(webView, located)
-            cursor.clickAtNormalized(nx, ny, label = "Typing into ${located.optString("label", "field").take(18)}", bounds = bounds)
+            cursor.tapAtNormalized(nx, ny, label = "Select ${value.take(16)}", bounds = bounds)
         }
-
-        val quotedText = JSONObject.quote(text)
+        val quotedTarget = JSONObject.quote(value.trim().lowercase())
         val script = buildTargetScript(elementId, selector, labelMatch) + """
-  if (!el) return JSON.stringify({ ok: false, reason: 'Input field not found' });
+  if (!el) return JSON.stringify({ ok: false, reason: 'Select element not found' });
+  if ((el.tagName || '').toLowerCase() !== 'select') return JSON.stringify({ ok: false, reason: 'Target is not a <select> dropdown' });
+  var target = $quotedTarget;
+  var opts = el.options || [];
+  var chosenIdx = -1;
+  for (var i = 0; i < opts.length; i++) {
+    var t = (opts[i].text || '').trim().toLowerCase();
+    var v = (opts[i].value || '').trim().toLowerCase();
+    if (t === target || v === target) { chosenIdx = i; break; }
+    if (chosenIdx < 0 && (t.indexOf(target) >= 0 || v.indexOf(target) >= 0)) chosenIdx = i;
+  }
+  if (chosenIdx < 0) return JSON.stringify({ ok: false, reason: 'Option not found in dropdown' });
+  el.selectedIndex = chosenIdx;
+  el.value = opts[chosenIdx].value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return JSON.stringify({ ok: true, chosen: (opts[chosenIdx].text || opts[chosenIdx].value || '').trim() });
+})();
+"""
+        val res = evalJson(webView, script)
+        return if (res?.optBoolean("ok") == true) {
+            delay(120L)
+            val chosen = res.optString("chosen", value)
+            ActionResult.Success(
+                summary = "Selected option '$chosen'",
+                data = mapOf("valueMatched" to "true", "chosen" to chosen)
+            )
+        } else {
+            ActionResult.Failed(res?.optString("reason") ?: "Could not select option")
+        }
+    }
+
+    private suspend fun pressEnter(elementId: Int?, cursor: CursorController?): ActionResult =
+        pressKey("Enter", elementId, cursor)
+
+    private suspend fun pressKey(key: String, elementId: Int?, cursor: CursorController?): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val normalizedKey = when (key.lowercase()) {
+            "enter" -> "Enter"
+            "escape", "esc" -> "Escape"
+            "tab" -> "Tab"
+            "backspace" -> "Backspace"
+            "arrowdown" -> "ArrowDown"
+            "arrowup" -> "ArrowUp"
+            "arrowleft" -> "ArrowLeft"
+            "arrowright" -> "ArrowRight"
+            "space", " " -> " "
+            else -> key
+        }
+        val keyCode = when (normalizedKey) {
+            "Enter" -> 13
+            "Escape" -> 27
+            "Tab" -> 9
+            "Backspace" -> 8
+            "ArrowDown" -> 40
+            "ArrowUp" -> 38
+            "ArrowLeft" -> 37
+            "ArrowRight" -> 39
+            " " -> 32
+            else -> 0
+        }
+        cursor?.setStatusLabel("Key: ${if (normalizedKey == " ") "Space" else normalizedKey}")
+        val targetJs = if (elementId != null) {
+            "var el = (window.__skyElements && window.__skyElements['$elementId']) || document.querySelector('[data-sky-id=\"$elementId\"]') || document.activeElement || document.body;"
+        } else {
+            "var el = document.activeElement || document.body;"
+        }
+        val script = """
+(function() {
+  $targetJs
+  if (!el) return JSON.stringify({ ok: false, reason: 'No active element' });
   try {
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    var tag = (el.tagName || '').toLowerCase();
-    var type = (el.getAttribute('type') || '').toLowerCase();
-    var isSensitive = type === 'password' || ((el.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0);
-    var nextVal = $quotedText;
-    if (el.focus) el.focus();
-    if (el.isContentEditable) {
-      el.textContent = nextVal;
-    } else {
-      var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-      var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-      if (setter && setter.set) setter.set.call(el, nextVal);
-      else el.value = nextVal;
-    }
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    var matched = el.isContentEditable ? (el.textContent === nextVal) : (el.value === nextVal);
-    var label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || tag).slice(0, 50);
-    var submitted = false;
-    if (${if (submit) "true" else "false"}) {
-      var evOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-      el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
-      el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
-      el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
-      if (el.form) {
-        if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-        else el.form.submit();
+    var k = ${JSONObject.quote(normalizedKey)};
+    var evOpts = { key: k, code: k === ' ' ? 'Space' : k, keyCode: $keyCode, which: $keyCode, bubbles: true, cancelable: true, composed: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
+    if (k === 'Enter' || k === ' ') el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
+    el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
+    var submittedForm = false;
+    if (k === 'Enter' && el.form) {
+      if (typeof el.form.requestSubmit === 'function') {
+        try { el.form.requestSubmit(); } catch (_) { el.form.submit(); }
+      } else {
+        el.form.submit();
       }
-      submitted = true;
+      submittedForm = true;
     }
-    return JSON.stringify({ ok: true, matched: matched, sensitive: isSensitive, label: label, submitted: submitted });
+    return JSON.stringify({ ok: true, submittedForm: submittedForm });
   } catch (e) {
     return JSON.stringify({ ok: false, reason: String(e) });
   }
@@ -306,32 +631,210 @@ class BrowserAutomationEngine(
 """
         val res = evalJson(webView, script)
         return if (res?.optBoolean("ok") == true) {
-            if (submit) {
-                delay(600L)
-                waitForPageSettle(webView, maxWaitMs = 3500L)
-            }
-            val isSensitive = res.optBoolean("sensitive", false)
-            val label = res.optString("label", "field")
-            val shown = if (isSensitive) "••••••" else text.take(40)
-            val submittedSuffix = if (res.optBoolean("submitted", false)) " & submitted" else ""
+            delay(if (normalizedKey == "Enter") 240L else 120L)
+            if (normalizedKey == "Enter") waitForPageSettle(webView, maxWaitMs = 2400L)
+            val submitted = res.optBoolean("submittedForm", false)
             ActionResult.Success(
-                summary = "Filled '$label' with '$shown'$submittedSuffix",
-                data = mapOf(
-                    "label" to label,
-                    "valueMatched" to res.optBoolean("matched", false).toString(),
-                    "sensitive" to isSensitive.toString(),
-                    "submitted" to res.optBoolean("submitted", false).toString()
-                )
+                summary = if (submitted) "Submitted form via Enter" else "Pressed $normalizedKey",
+                data = mapOf("key" to normalizedKey, "submittedForm" to submitted.toString())
             )
         } else {
-            ActionResult.Failed(res?.optString("reason") ?: "Could not fill field")
+            ActionResult.Failed(res?.optString("reason") ?: "Could not press key $normalizedKey")
         }
+    }
+
+    private suspend fun scroll(
+        direction: String,
+        containerId: Int?,
+        amount: String,
+        targetText: String?,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val dir = direction.lowercase()
+        val factor = when (amount.lowercase()) {
+            "small" -> 0.35
+            "large" -> 0.90
+            "page" -> 0.85
+            else -> 0.68
+        }
+        val horizontal = dir == "left" || dir == "right"
+
+        // Direct scroll-to-text mode when requested
+        if (!targetText.isNullOrBlank()) {
+            val quoted = JSONObject.quote(targetText.trim().lowercase())
+            val findAndScroll = """
+(function() {
+  var q = $quoted;
+  var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
+  var node;
+  while ((node = walker.nextNode())) {
+    var txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (txt && txt.indexOf(q) >= 0) {
+      var el = node.parentElement;
+      if (el && el.scrollIntoView) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+        return JSON.stringify({ ok: true, found: txt.slice(0, 60) });
+      }
+    }
+  }
+  return JSON.stringify({ ok: false });
+})();
+"""
+            val found = evalJson(webView, findAndScroll)
+            if (found?.optBoolean("ok") == true) {
+                cursor?.playScroll(dir)
+                delay(240L)
+                return ActionResult.Success(
+                    summary = "Scrolled to '${found.optString("found", targetText)}'",
+                    data = mapOf("direction" to dir, "scrolledToTarget" to "true")
+                )
+            }
+        }
+
+        // Smart container resolution: explicit containerId -> modal dialog scroller -> nested container -> window.
+        val initScript = """
+(function() {
+  var dir = ${JSONObject.quote(dir)};
+  var isHoriz = ${if (horizontal) "true" else "false"};
+  var factor = $factor;
+  var explicitId = ${containerId ?: -1};
+  var target = null;
+
+  function canScrollAxis(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    var st = window.getComputedStyle(el);
+    if (!st) return false;
+    if (isHoriz) {
+      return (st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowX === 'overlay') && (el.scrollWidth - el.clientWidth > 12);
+    }
+    return (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay') && (el.scrollHeight - el.clientHeight > 12);
+  }
+
+  if (explicitId >= 0) {
+    target = (window.__skyScrollers && window.__skyScrollers[String(explicitId)]) ||
+      document.querySelector('[data-sky-scroll-id="' + explicitId + '"]');
+  }
+
+  var winMaxY = Math.max(0, Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0) - (window.innerHeight || 0));
+  var winMaxX = Math.max(0, Math.max(document.body ? document.body.scrollWidth : 0, document.documentElement ? document.documentElement.scrollWidth : 0) - (window.innerWidth || 0));
+
+  if (!target) {
+    // Prefer visible dialog/modal scrollers first.
+    var dlgs = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]');
+    for (var di = 0; di < dlgs.length && !target; di++) {
+      var d = dlgs[di];
+      if (canScrollAxis(d)) { target = d; break; }
+      var inner = d.querySelectorAll('*');
+      for (var ii = 0; ii < inner.length; ii++) {
+        if (canScrollAxis(inner[ii])) { target = inner[ii]; break; }
+      }
+    }
+  }
+
+  if (!target && ((isHoriz && winMaxX <= 12) || (!isHoriz && winMaxY <= 12))) {
+    var bestArea = 0;
+    var keys = window.__skyScrollers ? Object.keys(window.__skyScrollers) : [];
+    for (var ki = 0; ki < keys.length; ki++) {
+      var cand = window.__skyScrollers[keys[ki]];
+      if (!canScrollAxis(cand)) continue;
+      var r = cand.getBoundingClientRect();
+      var area = Math.max(0, r.width) * Math.max(0, r.height);
+      if (area > bestArea) { bestArea = area; target = cand; }
+    }
+  }
+
+  var isWin = !target;
+  window.__skyActiveScroller = isWin ? null : target;
+  var label = isWin ? 'window' : ((target.getAttribute('aria-label') || target.id || target.tagName || 'container').slice(0, 32));
+  var before = isWin ? (isHoriz ? (window.scrollX || 0) : (window.scrollY || 0)) : (isHoriz ? target.scrollLeft : target.scrollTop);
+  var span = isWin ? (isHoriz ? (window.innerWidth || 360) : (window.innerHeight || 600)) : (isHoriz ? target.clientWidth : target.clientHeight);
+  var maxPos = isWin ? (isHoriz ? winMaxX : winMaxY) : Math.max(0, isHoriz ? (target.scrollWidth - target.clientWidth) : (target.scrollHeight - target.clientHeight));
+
+  var dest = before;
+  if (dir === 'top') dest = 0;
+  else if (dir === 'bottom') dest = maxPos;
+  else if (dir === 'up' || dir === 'left') dest = Math.max(0, before - Math.round(span * factor));
+  else dest = Math.min(maxPos, before + Math.round(span * factor));
+
+  // Smooth frame-based cubic-out easing for crisp, reliable positioning.
+  var startVal = before;
+  var delta = dest - startVal;
+  var durationMs = Math.min(260, Math.max(120, Math.abs(delta) * 0.25));
+  var startTime = performance.now();
+  window.__skyScrollDone = false;
+
+  if (Math.abs(delta) < 2) {
+    window.__skyScrollDone = true;
+  } else {
+    function step(now) {
+      var p = Math.min(1, (now - startTime) / durationMs);
+      var eased = 1 - Math.pow(1 - p, 3);
+      var val = Math.round(startVal + delta * eased);
+      if (isWin) {
+        if (isHoriz) window.scrollTo(val, window.scrollY || 0);
+        else window.scrollTo(window.scrollX || 0, val);
+      } else {
+        if (isHoriz) target.scrollLeft = val;
+        else target.scrollTop = val;
+      }
+      if (p < 1) requestAnimationFrame(step);
+      else window.__skyScrollDone = true;
+    }
+    requestAnimationFrame(step);
+  }
+
+  return JSON.stringify({ ok: true, isWin: isWin, label: label, before: Math.round(before), targetPos: Math.round(dest), maxPos: Math.round(maxPos), axis: isHoriz ? 'x' : 'y' });
+})();
+"""
+        val initRes = evalJson(webView, initScript)
+            ?: return ActionResult.Failed("Scroll execution failed")
+        val label = initRes.optString("label", "window")
+        val before = initRes.optInt("before", 0)
+        val maxPos = initRes.optInt("maxPos", 0)
+        val axis = initRes.optString("axis", "y")
+
+        cursor?.playScroll(dir)
+
+        // Wait until rAF scroll finishes (capped at 360ms).
+        val waitStart = System.currentTimeMillis()
+        while (System.currentTimeMillis() - waitStart < 360L) {
+            val done = withContext(Dispatchers.Main.immediate) {
+                domObserver.evaluateJs(webView, "Boolean(window.__skyScrollDone);") == "true"
+            }
+            if (done) break
+            delay(35L)
+        }
+
+        val afterScript = if (horizontal) {
+            "Math.round(window.__skyActiveScroller ? window.__skyActiveScroller.scrollLeft : (window.scrollX || 0));"
+        } else {
+            "Math.round(window.__skyActiveScroller ? window.__skyActiveScroller.scrollTop : (window.scrollY || 0));"
+        }
+        val after = withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, afterScript)?.toIntOrNull() ?: initRes.optInt("targetPos", before)
+        }
+        val where = if (label == "window") "" else " [$label]"
+        return ActionResult.Success(
+            summary = "Scrolled $dir$where (${axis}: $before -> $after / $maxPos)",
+            data = mapOf(
+                "direction" to dir,
+                "axis" to axis,
+                "container" to label,
+                "beforePos" to before.toString(),
+                "afterPos" to after.toString(),
+                "maxPos" to maxPos.toString(),
+                "beforeY" to before.toString(),
+                "afterY" to after.toString()
+            )
+        )
     }
 
     private suspend fun ocrScreen(cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.setStatusLabel("Running OCR…")
+        cursor?.setStatusLabel("Scanning text…")
         val regions = ocrEngine.scanViewport(webView)
         val preview = regions.take(15).joinToString("; ") {
             "@(${"%.2f".format(it.normX)},${"%.2f".format(it.normY)}) \"${it.text.take(30)}\""
@@ -342,88 +845,10 @@ class BrowserAutomationEngine(
         )
     }
 
-    private suspend fun pressEnter(elementId: Int?, cursor: CursorController?): ActionResult {
-        val webView = tabBridge.activeWebView()
-            ?: return ActionResult.Failed("No active browser tab")
-        cursor?.setStatusLabel("Pressing Enter…")
-        val targetJs = if (elementId != null) {
-            "var el = document.querySelector('[data-sky-id=\"$elementId\"]') || document.activeElement;"
-        } else {
-            "var el = document.activeElement;"
-        }
-        val script = """
-(function() {
-  $targetJs
-  if (!el) return JSON.stringify({ ok: false, reason: 'No active element' });
-  try {
-    var evOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
-    el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
-    el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
-    if (el.form) {
-      if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
-      else el.form.submit();
-      return JSON.stringify({ ok: true, submittedForm: true });
-    }
-    return JSON.stringify({ ok: true, submittedForm: false });
-  } catch (e) {
-    return JSON.stringify({ ok: false, reason: String(e) });
-  }
-})();
-"""
-        val res = evalJson(webView, script)
-        return if (res?.optBoolean("ok") == true) {
-            delay(600L)
-            waitForPageSettle(webView, maxWaitMs = 3500L)
-            val submitted = res.optBoolean("submittedForm", false)
-            ActionResult.Success(
-                summary = if (submitted) "Submitted form via Enter" else "Dispatched Enter key",
-                data = mapOf("submittedForm" to submitted.toString())
-            )
-        } else {
-            ActionResult.Failed(res?.optString("reason") ?: "Could not press Enter")
-        }
-    }
-
-    private suspend fun scroll(direction: String, cursor: CursorController?): ActionResult {
-        val webView = tabBridge.activeWebView()
-            ?: return ActionResult.Failed("No active browser tab")
-        val dir = direction.lowercase()
-        val beforeScript = "Math.round(window.scrollY || window.pageYOffset || 0);"
-        val before = withContext(Dispatchers.Main.immediate) {
-            domObserver.evaluateJs(webView, beforeScript)?.toIntOrNull() ?: 0
-        }
-
-        val scrollJs = """
-(function() {
-  var vh = window.innerHeight || 600;
-  var dir = ${JSONObject.quote(dir)};
-  if (dir === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
-  else if (dir === 'bottom') window.scrollTo({ top: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight), behavior: 'smooth' });
-  else if (dir === 'up') window.scrollBy({ top: -Math.round(vh * 0.78), behavior: 'smooth' });
-  else window.scrollBy({ top: Math.round(vh * 0.78), behavior: 'smooth' });
-  return JSON.stringify({ ok: true });
-})();
-"""
-        withContext(Dispatchers.Main.immediate) {
-            domObserver.evaluateJs(webView, scrollJs)
-        }
-        cursor?.playScroll(dir)
-        delay(320L)
-
-        val after = withContext(Dispatchers.Main.immediate) {
-            domObserver.evaluateJs(webView, beforeScript)?.toIntOrNull() ?: before
-        }
-        return ActionResult.Success(
-            summary = "Scrolled $dir (y: $before -> $after)",
-            data = mapOf("direction" to dir, "beforeY" to before.toString(), "afterY" to after.toString())
-        )
-    }
-
     private suspend fun historyAction(forward: Boolean, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.moveToNormalized(if (forward) 0.75f else 0.25f, 0.85f, label = if (forward) "Going forward" else "Going back")
+        cursor?.moveToNormalized(if (forward) 0.72f else 0.28f, 0.88f, label = if (forward) "Forward" else "Back")
         val acted = withContext(Dispatchers.Main.immediate) {
             if (forward && webView.canGoForward()) {
                 webView.goForward(); true
@@ -432,7 +857,7 @@ class BrowserAutomationEngine(
             } else false
         }
         return if (acted) {
-            waitForPageSettle(webView, 3000L)
+            waitForPageSettle(webView, 2500L)
             val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
             ActionResult.Success(
                 summary = if (forward) "Went forward to $url" else "Went back to $url",
@@ -446,9 +871,9 @@ class BrowserAutomationEngine(
     private suspend fun reload(cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.moveToNormalized(0.5f, 0.15f, label = "Reloading page…")
+        cursor?.moveToNormalized(0.5f, 0.14f, label = "Reloading…")
         withContext(Dispatchers.Main.immediate) { webView.reload() }
-        waitForPageSettle(webView, 4000L)
+        waitForPageSettle(webView, 3200L)
         val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         return ActionResult.Success("Reloaded $url", mapOf("url" to url))
     }
@@ -459,7 +884,7 @@ class BrowserAutomationEngine(
             tabBridge.openNewTab(normalized, foreground = true)
         }
         return if (ok) {
-            delay(450L)
+            delay(280L)
             ActionResult.Success(
                 summary = if (normalized != null) "Opened new tab at $normalized" else "Opened new blank tab",
                 data = mapOf("tabCount" to tabBridge.listTabs().size.toString())
@@ -543,16 +968,19 @@ class BrowserAutomationEngine(
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < maxWaitMs) {
             val progress = withContext(Dispatchers.Main.immediate) { webView.progress }
-            if (progress >= 100 && System.currentTimeMillis() - start >= 400L) {
-                break
+            if (progress >= 100 && System.currentTimeMillis() - start >= 120L) {
+                val ready = withContext(Dispatchers.Main.immediate) {
+                    domObserver.evaluateJs(webView, "document.readyState === 'complete' || document.readyState === 'interactive'")
+                }
+                if (ready == "true") break
             }
-            delay(180L)
+            delay(110L)
         }
     }
 
     private fun buildTargetScript(elementId: Int?, selector: String?, textMatch: String?): String {
         val findById = if (elementId != null) {
-            "el = document.querySelector('[data-sky-id=\"$elementId\"]');"
+            "el = (window.__skyElements && window.__skyElements['$elementId']) || document.querySelector('[data-sky-id=\"$elementId\"]');"
         } else ""
         val findBySelector = if (!selector.isNullOrBlank()) {
             "if (!el) { try { el = document.querySelector(${JSONObject.quote(selector)}); } catch (_) {} }"
@@ -562,18 +990,24 @@ class BrowserAutomationEngine(
             """
   if (!el) {
     var targetText = $quoted;
-    var nodes = document.querySelectorAll('a, button, input, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"], summary');
-    var bestPartial = null;
+    var nodes = document.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], summary');
+    var bestScore = 0;
+    var bestNode = null;
     for (var ti = 0; ti < nodes.length; ti++) {
       var cand = nodes[ti];
       var r = cand.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
-      var txt = ((cand.innerText || cand.getAttribute('aria-label') || cand.getAttribute('placeholder') || cand.getAttribute('title') || cand.value || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
-      if (!txt) continue;
-      if (txt === targetText) { el = cand; break; }
-      if (!bestPartial && txt.indexOf(targetText) >= 0) bestPartial = cand;
+      var raw = ((cand.getAttribute('aria-label') || '') + ' ' + (cand.getAttribute('placeholder') || '') + ' ' + (cand.getAttribute('title') || '') + ' ' + (cand.innerText || cand.value || '')).replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!raw) continue;
+      var primary = (cand.innerText || cand.getAttribute('aria-label') || cand.getAttribute('placeholder') || cand.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      var score = 0;
+      if (primary === targetText) score = 100;
+      else if (raw === targetText) score = 95;
+      else if (primary.indexOf(targetText) === 0) score = 80;
+      else if (raw.indexOf(targetText) >= 0) score = 60 - Math.min(20, Math.floor(raw.length / 10));
+      if (score > bestScore) { bestScore = score; bestNode = cand; }
     }
-    if (!el && bestPartial) el = bestPartial;
+    if (bestNode) el = bestNode;
   }
 """
         } else ""
@@ -610,7 +1044,6 @@ class BrowserAutomationEngine(
         val right = obj.optDouble("right", left + 40.0).toFloat()
         val bottom = obj.optDouble("bottom", top + 40.0).toFloat()
 
-        // Aim at the visible intersection so partially scrolled elements keep the visual reticle centered on screen.
         val visLeft = left.coerceIn(0f, vw)
         val visTop = top.coerceIn(0f, vh)
         val visRight = right.coerceIn(0f, vw)

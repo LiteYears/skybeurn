@@ -57,4 +57,28 @@ class ResultVerifierTest {
         assertTrue(v.passed)
         assertEquals(0.98f, v.confidence, 0.01f)
     }
+
+    @Test
+    fun verifyFillField_withValidationError_failsWithoutBlindRetry() {
+        val snap = DomSnapshot(url = "https://example.com/signup")
+        val action = AgentAction.Browser(BrowserOperation.FILL_FIELD, mapOf("elementId" to "2", "text" to "bad-email"))
+        val res = ActionResult.Success("ok", mapOf("valueMatched" to "true", "validationError" to "Invalid email format"))
+        val v = verifier.verify(action, res, snap, snap)
+        assertFalse(v.passed)
+        assertFalse(v.retryable)
+        assertTrue(v.actual.contains("Invalid email format"))
+    }
+
+    @Test
+    fun verifyScroll_horizontalNestedContainerMovement() {
+        val snap = DomSnapshot(url = "https://example.com")
+        val action = AgentAction.Browser(BrowserOperation.SCROLL, mapOf("direction" to "right", "containerId" to "2"))
+        val res = ActionResult.Success(
+            "ok",
+            mapOf("axis" to "x", "beforePos" to "0", "afterPos" to "320", "maxPos" to "900")
+        )
+        val v = verifier.verify(action, res, snap, snap)
+        assertTrue(v.passed)
+        assertTrue(v.actual.contains("scrollX 0 -> 320"))
+    }
 }

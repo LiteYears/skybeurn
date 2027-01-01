@@ -15,6 +15,7 @@ import com.google.android.material.textfield.TextInputEditText
 import de.baumann.browser.R
 import de.baumann.browser.ai.model.AgentConfig
 import de.baumann.browser.ai.model.ProviderPreset
+import de.baumann.browser.ai.model.TypingSpeed
 import de.baumann.browser.ai.runtime.AgentTaskRunner
 
 /**
@@ -28,6 +29,7 @@ object AgentSettingsDialog {
         val view = LayoutInflater.from(context).inflate(R.layout.dialog_sky_agent_settings, null)
 
         val spinner: Spinner = view.findViewById(R.id.settings_provider_spinner)
+        val typingSpinner: Spinner = view.findViewById(R.id.settings_typing_speed_spinner)
         val baseUrlInput: TextInputEditText = view.findViewById(R.id.settings_base_url)
         val apiKeyInput: TextInputEditText = view.findViewById(R.id.settings_api_key)
         val modelInput: TextInputEditText = view.findViewById(R.id.settings_model)
@@ -53,8 +55,17 @@ object AgentSettingsDialog {
             presets.map { it.displayName }
         )
 
+        val typingSpeeds = TypingSpeed.entries
+        typingSpinner.setPopupBackgroundResource(R.drawable.bg_card_modern)
+        typingSpinner.adapter = ArrayAdapter(
+            context,
+            android.R.layout.simple_spinner_dropdown_item,
+            typingSpeeds.map { it.displayName }
+        )
+
         var suppressSpinner = true
         spinner.setSelection(presets.indexOf(current.preset).coerceAtLeast(0))
+        typingSpinner.setSelection(typingSpeeds.indexOf(current.typingSpeed).coerceAtLeast(0))
         baseUrlInput.setText(current.baseUrl)
         apiKeyInput.setText(current.apiKey)
         modelInput.setText(current.model)
@@ -100,7 +111,8 @@ object AgentSettingsDialog {
                 enableOcrGrounding = ocrSwitch.isChecked,
                 enableVisionGrounding = visionSwitch.isChecked,
                 showLiveCursor = cursorSwitch.isChecked,
-                autoPeekBrowser = autoPeekSwitch.isChecked
+                autoPeekBrowser = autoPeekSwitch.isChecked,
+                typingSpeed = typingSpeeds.getOrElse(typingSpinner.selectedItemPosition) { TypingSpeed.NATURAL }
             )
         }
 

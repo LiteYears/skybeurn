@@ -186,4 +186,15 @@ class AiProviderParserTest {
             }
         assertTrue(de.baumann.browser.ai.runtime.AgentTaskRunner.isSevereScrollLoopCheck(oscillating))
     }
+
+    @Test
+    fun mapToolToAction_supportsSelectOptionAndPressKey() {
+        val sel = client.mapToolToAction("select_option", mapOf("elementId" to "5", "value" to "Pro")) as AgentAction.Browser
+        assertEquals(BrowserOperation.SELECT_OPTION, sel.operation)
+        assertEquals("Pro", sel.arguments["value"])
+
+        val key = client.mapToolToAction("press_key", mapOf("key" to "Escape")) as AgentAction.Browser
+        assertEquals(BrowserOperation.PRESS_KEY, key.operation)
+        assertEquals("Escape", key.arguments["key"])
+    }
 }

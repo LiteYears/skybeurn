@@ -135,4 +135,43 @@ class HybridActionRouterTest {
         )
         assertTrue(result is ActionResult.Success)
     }
+
+    @Test
+    fun selectOption_validArgs_allowed_andMissingValueRejected() = runTest {
+        val ok = router().execute(
+            AgentAction.Browser(BrowserOperation.SELECT_OPTION, mapOf("elementId" to "4", "value" to "United States"))
+        )
+        assertTrue(ok is ActionResult.Success)
+
+        val bad = router().execute(
+            AgentAction.Browser(BrowserOperation.SELECT_OPTION, mapOf("elementId" to "4"))
+        )
+        assertTrue(bad is ActionResult.Rejected)
+    }
+
+    @Test
+    fun pressKey_validKeyAllowed_invalidRejected() = runTest {
+        val ok = router().execute(
+            AgentAction.Browser(BrowserOperation.PRESS_KEY, mapOf("key" to "Escape"))
+        )
+        assertTrue(ok is ActionResult.Success)
+
+        val bad = router().execute(
+            AgentAction.Browser(BrowserOperation.PRESS_KEY, mapOf("key" to "FormatDisk"))
+        )
+        assertTrue(bad is ActionResult.Rejected)
+    }
+
+    @Test
+    fun scroll_horizontalAndNestedContainer_allowed() = runTest {
+        val ok = router().execute(
+            AgentAction.Browser(BrowserOperation.SCROLL, mapOf("direction" to "right", "containerId" to "2"))
+        )
+        assertTrue(ok is ActionResult.Success)
+
+        val bad = router().execute(
+            AgentAction.Browser(BrowserOperation.SCROLL, mapOf("direction" to "down", "containerId" to "-1"))
+        )
+        assertTrue(bad is ActionResult.Rejected)
+    }
 }

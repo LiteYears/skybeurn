@@ -9,6 +9,7 @@ import de.baumann.browser.ai.model.DomSnapshot
 import de.baumann.browser.ai.model.PlannedTurn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,13 +22,14 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Decoupled OpenAI-compatible AI client (NVIDIA NIM default, OpenAI, or any custom endpoint).
- * Supports structured tool calling and SSE streaming with graceful non-streaming fallback.
+ * Supports structured tool calling, persistent HTTP pooling, and SSE streaming with graceful fallback.
  */
 class AiProviderClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(5, 3, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 ) {
@@ -42,6 +44,8 @@ class AiProviderClient(
         shizukuStatus: String,
         screenshotDataUrl: String? = null,
         loopWarning: String? = null,
+        planNotes: String = "",
+        visitedUrls: List<String> = emptyList(),
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -52,7 +56,9 @@ class AiProviderClient(
                 recentSteps = recentSteps,
                 stepNumber = stepNumber,
                 maxSteps = config.maxSteps,
-                loopWarning = loopWarning
+                loopWarning = loopWarning,
+                planNotes = planNotes,
+                visitedUrls = visitedUrls
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
@@ -83,8 +89,8 @@ class AiProviderClient(
                     .put("messages", messages)
                     .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
                     .put("tool_choice", "auto")
-                    .put("temperature", 0.2)
-                    .put("max_tokens", 700)
+                    .put("temperature", 0.15)
+                    .put("max_tokens", 850)
                     .put("stream", true)
 
                 val reqBuilder = Request.Builder()
@@ -131,12 +137,12 @@ class AiProviderClient(
                 if (isSafetyOutage && includeScreenshot) {
                     includeScreenshot = false
                     attempt++
-                    kotlinx.coroutines.delay(900L)
+                    kotlinx.coroutines.delay(500L)
                     continue
                 }
 
                 if ((isTransientHttp || isTransientNetwork) && attempt < maxRetries) {
-                    val backoffMs = if (attempt == 0) 1200L else 2500L
+                    val backoffMs = if (attempt == 0) 650L else 1500L
                     attempt++
                     kotlinx.coroutines.delay(backoffMs)
                     continue
@@ -357,7 +363,9 @@ class AiProviderClient(
             "click_element" -> AgentAction.Browser(BrowserOperation.CLICK_ELEMENT, args)
             "click_at" -> AgentAction.Browser(BrowserOperation.CLICK_AT, args)
             "fill_field" -> AgentAction.Browser(BrowserOperation.FILL_FIELD, args)
+            "select_option" -> AgentAction.Browser(BrowserOperation.SELECT_OPTION, args)
             "press_enter" -> AgentAction.Browser(BrowserOperation.PRESS_ENTER, args)
+            "press_key" -> AgentAction.Browser(BrowserOperation.PRESS_KEY, args)
             "scroll" -> AgentAction.Browser(BrowserOperation.SCROLL, args)
             "go_back" -> AgentAction.Browser(BrowserOperation.GO_BACK, args)
             "go_forward" -> AgentAction.Browser(BrowserOperation.GO_FORWARD, args)

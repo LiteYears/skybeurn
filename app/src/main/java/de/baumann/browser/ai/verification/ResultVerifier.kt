@@ -92,14 +92,18 @@ class ResultVerifier {
                 val textChanged = after.visibleText != before.visibleText
                 val elemDelta = after.elements.size != before.elements.size
                 val scrollChanged = after.scrollY != before.scrollY
-                if (urlChanged || textChanged || elemDelta || scrollChanged) {
+                val stateChanged = after.elements.map { it.stateFlags } != before.elements.map { it.stateFlags }
+                val overlayChanged = after.overlays.size != before.overlays.size
+                if (urlChanged || textChanged || elemDelta || scrollChanged || stateChanged || overlayChanged) {
                     val evidence = buildList {
                         if (urlChanged) add("URL changed")
+                        if (overlayChanged) add("overlays ${before.overlays.size}->${after.overlays.size}")
+                        if (stateChanged && !elemDelta) add("control state changed")
                         if (elemDelta) add("elements ${before.elements.size}->${after.elements.size}")
                         if (scrollChanged) add("scrollY ${before.scrollY}->${after.scrollY}")
                         if (textChanged && !urlChanged) add("DOM text updated")
                     }.joinToString(", ")
-                    VerificationResult(true, "UI state responds to click", evidence, 0.88f)
+                    VerificationResult(true, "UI state responds to click", evidence, 0.90f)
                 } else {
                     VerificationResult(true, "Click dispatched", "Click sent; no major DOM delta observed yet", 0.50f)
                 }
@@ -107,16 +111,30 @@ class ResultVerifier {
             BrowserOperation.FILL_FIELD -> {
                 val matched = result.data["valueMatched"] == "true"
                 val isSensitive = result.data["sensitive"] == "true"
-                val detail = if (isSensitive) {
-                    if (matched) "Sensitive field updated (value redacted)" else "Sensitive field value mismatch"
-                } else {
-                    if (matched) "Input value confirmed in DOM" else "Input value did not match after dispatch"
+                val validationMsg = result.data["validationError"].orEmpty()
+                val detail = when {
+                    validationMsg.isNotBlank() && isSensitive -> "Sensitive field updated (validation: ${validationMsg.take(80)})"
+                    validationMsg.isNotBlank() -> "Validation error: ${validationMsg.take(90)}"
+                    isSensitive && matched -> "Sensitive field updated (value redacted)"
+                    isSensitive -> "Sensitive field value mismatch"
+                    matched -> "Input value confirmed in DOM"
+                    else -> "Input value did not match after dispatch"
                 }
                 VerificationResult(
-                    passed = matched,
-                    expected = "Field receives requested value",
+                    passed = matched && validationMsg.isBlank(),
+                    expected = "Field receives requested valid value",
                     actual = detail,
                     confidence = if (matched) 0.95f else 0.8f,
+                    retryable = !matched && validationMsg.isBlank()
+                )
+            }
+            BrowserOperation.SELECT_OPTION -> {
+                val matched = result.data["valueMatched"] == "true"
+                VerificationResult(
+                    passed = matched,
+                    expected = "Dropdown option selected",
+                    actual = result.summary,
+                    confidence = if (matched) 0.95f else 0.75f,
                     retryable = !matched
                 )
             }
@@ -134,20 +152,40 @@ class ResultVerifier {
                     VerificationResult(true, "Enter dispatched", "No navigation detected after Enter", 0.45f)
                 }
             }
+            BrowserOperation.PRESS_KEY -> {
+                val uiChanged = after.url != before.url ||
+                    after.overlays.size != before.overlays.size ||
+                    after.elements.size != before.elements.size ||
+                    after.visibleText != before.visibleText
+                VerificationResult(
+                    passed = true,
+                    expected = "Key '${action.arguments["key"].orEmpty()}' dispatched",
+                    actual = if (uiChanged) "${result.summary} (UI updated)" else result.summary,
+                    confidence = if (uiChanged) 0.88f else 0.65f
+                )
+            }
             BrowserOperation.SCROLL -> {
-                val beforeY = result.data["beforeY"]?.toIntOrNull() ?: before.scrollY
-                val afterY = result.data["afterY"]?.toIntOrNull() ?: after.scrollY
+                val beforePos = result.data["beforePos"]?.toIntOrNull()
+                    ?: result.data["beforeY"]?.toIntOrNull()
+                    ?: before.scrollY
+                val afterPos = result.data["afterPos"]?.toIntOrNull()
+                    ?: result.data["afterY"]?.toIntOrNull()
+                    ?: after.scrollY
+                val maxPos = result.data["maxPos"]?.toIntOrNull() ?: before.maxScrollY
                 val dir = action.arguments["direction"]?.lowercase() ?: "down"
-                val moved = when (dir) {
-                    "down", "bottom" -> afterY > beforeY || beforeY >= before.maxScrollY
-                    "up", "top" -> afterY < beforeY || beforeY == 0
-                    else -> afterY != beforeY
+                val scrolledToTarget = result.data["scrolledToTarget"] == "true"
+                val moved = when {
+                    scrolledToTarget -> true
+                    dir in setOf("down", "bottom", "right") -> afterPos > beforePos || beforePos >= maxPos
+                    dir in setOf("up", "top", "left") -> afterPos < beforePos || beforePos <= 0
+                    else -> afterPos != beforePos
                 }
+                val axisLabel = result.data["axis"]?.uppercase() ?: "Y"
                 VerificationResult(
                     passed = moved,
                     expected = "Scroll $dir",
-                    actual = "scrollY $beforeY -> $afterY (max=${before.maxScrollY})",
-                    confidence = if (moved) 0.9f else 0.65f,
+                    actual = "scroll$axisLabel $beforePos -> $afterPos (max=$maxPos)",
+                    confidence = if (moved) 0.92f else 0.65f,
                     retryable = !moved
                 )
             }

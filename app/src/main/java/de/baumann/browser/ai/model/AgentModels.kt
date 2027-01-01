@@ -64,6 +64,19 @@ enum class ProviderPreset(
     )
 }
 
+enum class TypingSpeed(
+    val displayName: String,
+    val minCharDelayMs: Long,
+    val maxCharDelayMs: Long,
+    val spacePauseBonusMs: Long,
+    val punctuationPauseBonusMs: Long
+) {
+    INSTANT("Instant (0 ms)", 0L, 0L, 0L, 0L),
+    FAST("Fast (12–24 ms)", 12L, 24L, 18L, 35L),
+    NATURAL("Natural (28–58 ms)", 28L, 58L, 42L, 95L),
+    DELIBERATE("Careful (60–115 ms)", 60L, 115L, 75L, 160L)
+}
+
 data class AgentConfig(
     val preset: ProviderPreset = ProviderPreset.NVIDIA_NIM,
     val baseUrl: String = ProviderPreset.NVIDIA_NIM.defaultBaseUrl,
@@ -76,7 +89,8 @@ data class AgentConfig(
     val enableVisionGrounding: Boolean = false,
     val enableOcrGrounding: Boolean = true,
     val showLiveCursor: Boolean = true,
-    val autoPeekBrowser: Boolean = true
+    val autoPeekBrowser: Boolean = true,
+    val typingSpeed: TypingSpeed = TypingSpeed.NATURAL
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || preset == ProviderPreset.CUSTOM)
@@ -125,7 +139,8 @@ data class AgentTask(
     val finalSummary: String? = null,
     val lastError: String? = null,
     val activeUrl: String = "",
-    val activeTitle: String = ""
+    val activeTitle: String = "",
+    val planNotes: String = ""
 )
 
 data class LogEntry(
@@ -134,6 +149,28 @@ data class LogEntry(
     val tag: String,
     val message: String
 )
+
+data class ScrollContainer(
+    val id: Int,
+    val label: String,
+    val axis: String, // "y", "x", or "xy"
+    val scrollTop: Int,
+    val maxScrollTop: Int,
+    val scrollLeft: Int,
+    val maxScrollLeft: Int,
+    val isWindow: Boolean = false,
+    val isDialog: Boolean = false,
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f
+) {
+    val verticalPercent: Int
+        get() = if (maxScrollTop <= 0) 100 else ((scrollTop.toFloat() / maxScrollTop.toFloat()) * 100f).toInt().coerceIn(0, 100)
+
+    val horizontalPercent: Int
+        get() = if (maxScrollLeft <= 0) 100 else ((scrollLeft.toFloat() / maxScrollLeft.toFloat()) * 100f).toInt().coerceIn(0, 100)
+}
 
 data class DomElement(
     val id: Int,
@@ -152,7 +189,9 @@ data class DomElement(
     val bottom: Float,
     val normX: Float = 0f,
     val normY: Float = 0f,
-    val occluded: Boolean = false
+    val occluded: Boolean = false,
+    val stateFlags: String = "",
+    val inShadowOrFrame: Boolean = false
 ) {
     val displayLabel: String
         get() = listOf(label, text, href)
@@ -192,6 +231,8 @@ data class DomSnapshot(
     val elements: List<DomElement> = emptyList(),
     val offscreenLinks: List<OffscreenLink> = emptyList(),
     val ocrRegions: List<OcrRegion> = emptyList(),
+    val scrollContainers: List<ScrollContainer> = emptyList(),
+    val validationErrors: List<String> = emptyList(),
     val capturedAt: Long = System.currentTimeMillis()
 ) {
     val isBlank: Boolean
@@ -200,10 +241,10 @@ data class DomSnapshot(
     val scrollPercent: Int
         get() = if (maxScrollY <= 0) 100 else ((scrollY.toFloat() / maxScrollY.toFloat()) * 100f).toInt().coerceIn(0, 100)
 
-    fun toPromptSummary(maxTextChars: Int = 2800, maxElements: Int = 85): String {
+    fun toPromptSummary(maxTextChars: Int = 2600, maxElements: Int = 90): String {
         val sb = StringBuilder()
         val scrollHint = when {
-            maxScrollY <= 20 -> "SINGLE-SCREEN (no vertical scroll)"
+            maxScrollY <= 20 -> "SINGLE-SCREEN (no window scroll)"
             scrollY <= 10 -> "AT TOP (0%)"
             scrollY >= maxScrollY - 10 -> "AT BOTTOM (100%)"
             else -> "$scrollPercent%"
@@ -211,9 +252,24 @@ data class DomSnapshot(
         sb.appendLine("URL: $url")
         sb.appendLine("Title: $title")
         sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY [$scrollHint] (viewport=${viewportWidth}x${viewportHeight})")
+        val nestedScrollers = scrollContainers.filter { !it.isWindow }
+        if (nestedScrollers.isNotEmpty()) {
+            sb.appendLine("Scrollable containers (use scroll containerId=ID for nested regions):")
+            nestedScrollers.take(6).forEach { sc ->
+                val dlg = if (sc.isDialog) " [MODAL]" else ""
+                val yInfo = if (sc.maxScrollTop > 12) "y=${sc.scrollTop}/${sc.maxScrollTop} (${sc.verticalPercent}%)" else ""
+                val xInfo = if (sc.maxScrollLeft > 12) "x=${sc.scrollLeft}/${sc.maxScrollLeft} (${sc.horizontalPercent}%)" else ""
+                val pos = listOf(yInfo, xInfo).filter { it.isNotEmpty() }.joinToString(" ")
+                sb.appendLine("  [SCROLL-${sc.id}]${dlg} axis=${sc.axis} $pos ${sc.label}")
+            }
+        }
         if (overlays.isNotEmpty()) {
-            sb.appendLine("ACTIVE OVERLAYS / MODALS (consider dismissing first if blocking):")
+            sb.appendLine("ACTIVE OVERLAYS / MODALS (dismiss first if blocking):")
             overlays.take(5).forEach { sb.appendLine("  ! $it") }
+        }
+        if (validationErrors.isNotEmpty()) {
+            sb.appendLine("FORM VALIDATION MESSAGES:")
+            validationErrors.take(5).forEach { sb.appendLine("  * $it") }
         }
         if (headings.isNotEmpty()) {
             sb.appendLine("Page structure (headings): ${headings.take(10).joinToString(" | ")}")
@@ -227,20 +283,22 @@ data class DomSnapshot(
                 val sensitiveTag = if (el.isSensitive) " [SENSITIVE-REDACTED]" else ""
                 val disabledTag = if (el.disabled) " [DISABLED]" else ""
                 val occludedTag = if (el.occluded) " [COVERED]" else ""
+                val stateTag = if (el.stateFlags.isNotBlank()) " [${el.stateFlags}]" else ""
+                val shadowTag = if (el.inShadowOrFrame) " [DEEP]" else ""
                 val typePart = if (el.inputType.isNotBlank()) " type=${el.inputType}" else ""
                 val rolePart = if (el.role.isNotBlank()) " role=${el.role}" else ""
                 val hrefPart = if (el.href.isNotBlank() && el.tag == "a") " href=${el.href}" else ""
                 val posPart = if (el.normX > 0f || el.normY > 0f) {
                     " @(${"%.2f".format(el.normX)},${"%.2f".format(el.normY)})"
                 } else ""
-                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$posPart$disabledTag$occludedTag$sensitiveTag ${el.displayLabel}")
+                sb.appendLine("  [${el.id}] <${el.tag}$rolePart$typePart$hrefPart>$posPart$stateTag$shadowTag$disabledTag$occludedTag$sensitiveTag ${el.displayLabel}")
             }
         } else {
             sb.appendLine("Visible interactive elements: none detected in viewport")
         }
         if (ocrRegions.isNotEmpty()) {
             sb.appendLine("On-screen OCR text map (use click_at with x,y if DOM misses a target):")
-            ocrRegions.take(40).forEach { r ->
+            ocrRegions.take(35).forEach { r ->
                 sb.appendLine("  [OCR] @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)}) \"${r.text.take(65)}\"")
             }
         }
@@ -282,7 +340,8 @@ data class PlannedTurn(
     val completionSummary: String = "",
     val needsUserInput: Boolean = false,
     val questionToUser: String = "",
-    val needsToolNudge: Boolean = false
+    val needsToolNudge: Boolean = false,
+    val planUpdate: String? = null
 )
 
 data class TabSummary(

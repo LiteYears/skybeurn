@@ -34,9 +34,23 @@ class DomSnapshotPromptTest {
                     disabled = false,
                     isSensitive = false,
                     left = 340f, top = 12f, right = 380f, bottom = 52f,
-                    normX = 0.92f, normY = 0.04f, occluded = true
+                    normX = 0.92f, normY = 0.04f, occluded = true,
+                    stateFlags = "COLLAPSED", inShadowOrFrame = true
                 )
             ),
+            scrollContainers = listOf(
+                de.baumann.browser.ai.model.ScrollContainer(
+                    id = 2,
+                    label = "chat-feed",
+                    axis = "y",
+                    scrollTop = 250,
+                    maxScrollTop = 1000,
+                    scrollLeft = 0,
+                    maxScrollLeft = 0,
+                    isDialog = true
+                )
+            ),
+            validationErrors = listOf("Please enter a valid email address"),
             offscreenLinks = listOf(
                 OffscreenLink(label = "Sign Up", href = "https://huggingface.co/join", tag = "a")
             ),
@@ -47,10 +61,16 @@ class DomSnapshotPromptTest {
 
         val text = snap.toPromptSummary()
         assertTrue(text.contains("AT BOTTOM (100%)"))
+        assertTrue(text.contains("[SCROLL-2] [MODAL]"))
+        assertTrue(text.contains("chat-feed"))
+        assertTrue(text.contains("FORM VALIDATION MESSAGES"))
+        assertTrue(text.contains("valid email"))
         assertTrue(text.contains("ACTIVE OVERLAYS"))
         assertTrue(text.contains("Cookie consent dialog"))
         assertTrue(text.contains("Page structure (headings)"))
         assertTrue(text.contains("[COVERED]"))
+        assertTrue(text.contains("[COLLAPSED]"))
+        assertTrue(text.contains("[DEEP]"))
         assertTrue(text.contains("menu-button"))
         assertTrue(text.contains("[OCR]"))
         assertTrue(text.contains("Sign Up"))
