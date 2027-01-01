@@ -292,8 +292,8 @@ Rules:
         )
         addTool(
             "ocr_screen",
-            "Run on-device ML Kit OCR on the current viewport to extract visible text and normalized (x, y) click coordinates.",
-            JSONObject()
+            "Run high-accuracy on-device ML Kit OCR on the current viewport to extract visible text and normalized (x, y) click coordinates. Optionally pass query to rank specific text matches.",
+            JSONObject().put("query", prop("string", "Optional target text, button label, or price to locate and rank first."))
         )
         addTool("go_back", "Go back in the current tab's history (only when a real page navigation occurred — never after ordinary scrolling).", JSONObject())
         addTool("go_forward", "Go forward in the current tab's history.", JSONObject())

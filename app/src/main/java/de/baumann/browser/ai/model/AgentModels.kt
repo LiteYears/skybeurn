@@ -214,7 +214,9 @@ data class OcrRegion(
     val left: Float = 0f,
     val top: Float = 0f,
     val right: Float = 0f,
-    val bottom: Float = 0f
+    val bottom: Float = 0f,
+    val confidence: Float = 1f,
+    val isActionable: Boolean = false
 )
 
 enum class OverlayKind {
@@ -464,9 +466,18 @@ data class DomSnapshot(
             sb.appendLine("Visible interactive elements: none detected in viewport")
         }
         if (ocrRegions.isNotEmpty()) {
-            sb.appendLine("On-screen OCR text map (use click_at with x,y if DOM misses a target):")
-            ocrRegions.take(35).forEach { r ->
-                sb.appendLine("  [OCR] @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)}) \"${r.text.take(65)}\"")
+            val selectedOcr = de.baumann.browser.ai.vision.OcrPostProcessor.selectForPrompt(
+                ocrRegions = ocrRegions,
+                domElements = elements,
+                maxCount = 30
+            )
+            if (selectedOcr.isNotEmpty()) {
+                sb.appendLine("On-screen OCR text map (use click_at with x,y if DOM misses a target):")
+                selectedOcr.forEach { r ->
+                    val tag = if (r.isActionable) "[OCR*]" else "[OCR]"
+                    val confTag = if (r.confidence in 0f..0.55f) " ~" else ""
+                    sb.appendLine("  $tag @(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)})$confTag \"${r.text.take(70)}\"")
+                }
             }
         }
         if (offscreenLinks.isNotEmpty()) {

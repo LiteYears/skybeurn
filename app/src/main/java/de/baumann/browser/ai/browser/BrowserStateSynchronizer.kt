@@ -295,7 +295,7 @@ class BrowserStateSynchronizer(
 
     companion object {
         fun ocrCacheKey(snapshot: DomSnapshot): String =
-            "${snapshot.url}|${snapshot.scrollY / 80}|${snapshot.overlayFingerprint.hashCode()}"
+            "${snapshot.url}|${snapshot.scrollX / 80}|${snapshot.scrollY / 80}|${snapshot.viewportWidth}x${snapshot.viewportHeight}|${snapshot.overlayFingerprint.hashCode()}"
 
         fun hasMateriallyChanged(before: DomSnapshot, after: DomSnapshot): Boolean {
             if (before.url != after.url) return true

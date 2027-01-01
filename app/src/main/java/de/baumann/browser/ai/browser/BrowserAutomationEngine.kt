@@ -150,7 +150,7 @@ class BrowserAutomationEngine(
             BrowserOperation.CLOSE_TAB -> closeTab(action.arguments["index"]?.toIntOrNull())
             BrowserOperation.LIST_TABS -> listTabs()
             BrowserOperation.CAPTURE_SCREENSHOT -> captureScreenshot()
-            BrowserOperation.OCR_SCREEN -> ocrScreen(cursor)
+            BrowserOperation.OCR_SCREEN -> ocrScreen(action.arguments["query"], cursor)
             BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 1500L)
         }
         // Keep per-tab scroll vs navigation flag accurate.
@@ -2106,18 +2106,45 @@ class BrowserAutomationEngine(
         )
     }
 
-    private suspend fun ocrScreen(cursor: CursorController?): ActionResult {
+    private suspend fun ocrScreen(query: String?, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.setStatusLabel("Scanning text…")
-        val regions = ocrEngine.scanViewport(webView)
-        val preview = regions.take(15).joinToString("; ") {
-            "@(${"%.2f".format(it.normX)},${"%.2f".format(it.normY)}) \"${it.text.take(30)}\""
-        }
-        return ActionResult.Success(
-            summary = if (regions.isEmpty()) "OCR found no readable text on screen" else "OCR found ${regions.size} text regions: $preview",
-            data = mapOf("regionCount" to regions.size.toString())
+        val cleanQuery = query?.trim().orEmpty()
+        cursor?.setStatusLabel(if (cleanQuery.isNotBlank()) "Scanning '$cleanQuery'…" else "Scanning text…")
+        val regions = ocrEngine.scanViewport(
+            webView = webView,
+            maxDimension = 1920,
+            maxRegions = 60,
+            timeoutMs = 4500L,
+            highAccuracy = true
         )
+        val matched = if (cleanQuery.isNotBlank()) {
+            de.baumann.browser.ai.vision.OcrPostProcessor.filterByQuery(regions, cleanQuery)
+        } else {
+            regions
+        }
+        val preview = matched.take(18).joinToString("; ") { r ->
+            val act = if (r.isActionable) "*" else ""
+            "@(${"%.2f".format(r.normX)},${"%.2f".format(r.normY)})$act \"${r.text.take(36)}\""
+        }
+        val summary = when {
+            regions.isEmpty() -> "OCR found no readable text on screen"
+            cleanQuery.isNotBlank() && matched.isEmpty() -> "OCR scanned ${regions.size} regions but found no match for '$cleanQuery'"
+            cleanQuery.isNotBlank() -> "OCR matched ${matched.size}/${regions.size} regions for '$cleanQuery': $preview"
+            else -> "OCR found ${regions.size} text regions (high-accuracy): $preview"
+        }
+        val data = buildMap {
+            put("regionCount", regions.size.toString())
+            put("matchCount", matched.size.toString())
+            if (cleanQuery.isNotBlank()) put("query", cleanQuery)
+            matched.firstOrNull()?.let { top ->
+                put("topText", top.text)
+                put("topX", top.normX.toString())
+                put("topY", top.normY.toString())
+                put("topConfidence", "%.2f".format(top.confidence))
+            }
+        }
+        return ActionResult.Success(summary = summary, data = data)
     }
 
     private suspend fun historyAction(forward: Boolean, cursor: CursorController?): ActionResult {
