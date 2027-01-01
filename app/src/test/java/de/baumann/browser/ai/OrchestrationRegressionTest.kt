@@ -151,7 +151,8 @@ class OrchestrationRegressionTest {
         val d2 = recovery.evaluateAndRecord(extractAction, "Get specs", result, snap, snap, okVerify)
         assertTrue(d2.shouldDeduplicate)
         assertEquals(FailureCause.NO_DOM_CHANGE, d2.failureCause)
-        assertTrue(d2.guidance.contains("identical DOM extraction", ignoreCase = true))
+        assertTrue(d2.guidance.contains("identical content", ignoreCase = true))
+        assertTrue(d2.guidance.contains("example.com", ignoreCase = true))
     }
 
     @Test

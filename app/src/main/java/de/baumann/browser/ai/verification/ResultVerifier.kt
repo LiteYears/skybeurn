@@ -74,18 +74,22 @@ class ResultVerifier {
                 val hostMatch = targetHost.isNotBlank() && (afterHost == targetHost || afterHost.endsWith(".$targetHost"))
                 val changed = after.url != before.url && after.url.isNotBlank()
                 val errorPage = result.data["errorPage"] == "true" || isErrorPage(afterTitle, afterUrl, after.visibleText)
+                val loadStatus = result.data["loadStatus"].orEmpty()
+                val researchProgress = result.data["researchProgress"].orEmpty()
+                val statusTag = listOf(loadStatus, researchProgress).filter { it.isNotBlank() }.joinToString(", ")
+                val suffix = if (statusTag.isNotBlank()) " [$statusTag]" else ""
                 when {
-                    errorPage -> VerificationResult(
+                    errorPage || loadStatus == "ERROR_PAGE" -> VerificationResult(
                         passed = false,
                         expected = "Loaded usable page at $targetUrl",
-                        actual = "Error page detected: '${afterTitle.ifBlank { afterUrl }}'",
+                        actual = "ERROR_PAGE: '${afterTitle.ifBlank { afterUrl }}' (research NOT advanced)",
                         confidence = 0.95f,
                         retryable = false,
                         failureCause = de.baumann.browser.ai.model.FailureCause.NAVIGATION_CHANGED,
                         stateChanged = changed
                     )
-                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is $afterUrl", 0.95f, stateChanged = changed)
-                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded $afterUrl", 0.72f, stateChanged = true)
+                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is $afterUrl$suffix", 0.95f, stateChanged = changed)
+                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded $afterUrl$suffix", 0.72f, stateChanged = true)
                     else -> VerificationResult(false, "Loaded $targetUrl", "URL remained ${after.url}", 0.8f, retryable = true, failureCause = de.baumann.browser.ai.model.FailureCause.LOADING_OR_TRANSITION)
                 }
             }
@@ -157,15 +161,21 @@ class ResultVerifier {
             }
             BrowserOperation.FILL_FIELD -> {
                 val matched = result.data["valueMatched"] == "true"
+                val truncated = result.data["truncated"] == "true"
                 val isSensitive = result.data["sensitive"] == "true"
+                val submitBlocked = result.data["submitBlocked"] == "true"
+                val expectedLen = result.data["expectedLength"]
+                val actualLen = result.data["actualLength"]
                 val validationMsg = result.data["validationError"].orEmpty()
                 val detail = when {
                     validationMsg.isNotBlank() && isSensitive -> "Sensitive field updated (validation: ${validationMsg.take(80)})"
                     validationMsg.isNotBlank() -> "Validation error: ${validationMsg.take(90)}"
                     isSensitive && matched -> "Sensitive field updated (value redacted)"
                     isSensitive -> "Sensitive field value mismatch"
-                    matched -> "Input value confirmed in DOM"
-                    else -> "Input value did not match after dispatch"
+                    truncated && submitBlocked -> "Input truncated ($actualLen/$expectedLen chars); premature form submission blocked"
+                    truncated -> "Input truncated ($actualLen/$expectedLen chars)"
+                    matched -> "Input value confirmed in DOM (${actualLen ?: "exact"} chars)"
+                    else -> "Input value did not match after dispatch (${actualLen ?: "?"}/${expectedLen ?: "?"} chars)"
                 }
                 val cause = when {
                     validationMsg.isNotBlank() -> de.baumann.browser.ai.model.FailureCause.VALIDATION_ERROR
@@ -176,7 +186,7 @@ class ResultVerifier {
                     passed = matched && validationMsg.isBlank(),
                     expected = "Field receives requested valid value",
                     actual = detail,
-                    confidence = if (matched) 0.95f else 0.8f,
+                    confidence = if (matched) 0.95f else 0.85f,
                     retryable = !matched && validationMsg.isBlank(),
                     failureCause = cause,
                     stateChanged = matched
@@ -286,9 +296,10 @@ class ResultVerifier {
                     )
                 }
             }
-            BrowserOperation.EXTRACT_CONTENT -> {
+            BrowserOperation.EXTRACT_CONTENT,
+            BrowserOperation.EXTRACT_SECTION -> {
                 val chars = result.data["charCount"]?.toIntOrNull() ?: 0
-                val requestedQuery = action.arguments["query"] ?: action.arguments["section"] ?: action.arguments["heading"]
+                val requestedQuery = action.arguments["heading"] ?: action.arguments["query"] ?: action.arguments["section"]
                 val foundTarget = result.data["foundTarget"] != "false"
                 val scope = result.data["scope"].orEmpty()
                 val targetHeading = result.data["targetHeading"].orEmpty()
@@ -317,6 +328,92 @@ class ResultVerifier {
                     targetVisible = ok
                 )
             }
+            BrowserOperation.FIND_IN_DOCUMENT -> {
+                val matchCount = result.data["matchCount"]?.toIntOrNull() ?: 0
+                val hasExcerpt = result.data["excerpt"].orEmpty().isNotBlank()
+                val ok = matchCount > 0 || hasExcerpt
+                VerificationResult(
+                    passed = ok,
+                    expected = "Find matches for '${action.arguments["query"].orEmpty()}'",
+                    actual = if (ok) "Found $matchCount matching snippet(s) in document" else "No matching snippets found in document",
+                    confidence = if (ok) 0.9f else 0.8f,
+                    retryable = false,
+                    failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
+                    targetVisible = ok
+                )
+            }
+            BrowserOperation.FIND_HEADING -> {
+                val found = result.data["foundTarget"] == "true"
+                val heading = result.data["targetHeading"].orEmpty()
+                VerificationResult(
+                    passed = found,
+                    expected = "Locate heading '${action.arguments["heading"] ?: action.arguments["query"].orEmpty()}'",
+                    actual = if (found) "Located heading '$heading'" else "HEADING_NOT_FOUND: no matching HTML heading",
+                    confidence = if (found) 0.92f else 0.85f,
+                    retryable = false,
+                    failureCause = if (found) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
+                    targetVisible = found
+                )
+            }
+            BrowserOperation.EXTRACT_ELEMENT -> {
+                val chars = result.data["charCount"]?.toIntOrNull() ?: 0
+                val ok = chars > 0 || result.data["excerpt"].orEmpty().isNotBlank()
+                VerificationResult(
+                    passed = ok,
+                    expected = "Extract DOM element text",
+                    actual = if (ok) "Extracted $chars chars from element" else "Element empty or not found",
+                    confidence = if (ok) 0.9f else 0.8f,
+                    retryable = false,
+                    failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
+                    targetVisible = ok
+                )
+            }
+            BrowserOperation.EXTRACT_PAGE_CONTENT -> {
+                val chars = result.data["charCount"]?.toIntOrNull() ?: 0
+                val startOff = result.data["startOffset"]?.toIntOrNull() ?: 0
+                val endOff = result.data["endOffset"]?.toIntOrNull() ?: chars
+                val ok = chars > 0 || result.data["excerpt"].orEmpty().isNotBlank()
+                VerificationResult(
+                    passed = ok,
+                    expected = "Extract main article content",
+                    actual = if (ok) "Extracted $chars chars ($startOff..$endOff)" else "No article content found",
+                    confidence = if (ok) 0.92f else 0.8f,
+                    retryable = false,
+                    failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
+                    targetVisible = ok
+                )
+            }
+            BrowserOperation.RESTORE_SCROLL -> {
+                val targetY = result.data["targetY"]?.toIntOrNull()
+                val afterY = result.data["afterY"]?.toIntOrNull() ?: after.scrollY
+                val ok = targetY == null || kotlin.math.abs(afterY - targetY) <= 120
+                VerificationResult(
+                    passed = ok,
+                    expected = "Restore scroll position",
+                    actual = "scrollY ${result.data["beforeY"] ?: before.scrollY} -> $afterY",
+                    confidence = if (ok) 0.9f else 0.7f,
+                    stateChanged = afterY != before.scrollY
+                )
+            }
+            BrowserOperation.RECORD_PRODUCT_SPEC -> {
+                val status = result.data["verificationStatus"].orEmpty()
+                val product = action.arguments["product"].orEmpty()
+                val field = action.arguments["field"].orEmpty()
+                VerificationResult(
+                    passed = true,
+                    expected = "Record $product.$field in research ledger",
+                    actual = "$product.$field recorded [$status]",
+                    confidence = 0.95f,
+                    stateChanged = true
+                )
+            }
+            BrowserOperation.GET_RESEARCH_STATUS -> VerificationResult(
+                passed = true,
+                expected = "Read research ledger status",
+                actual = result.summary,
+                confidence = 0.98f,
+                stateChanged = false
+            )
             BrowserOperation.SCROLL -> {
                 val beforePos = result.data["beforePos"]?.toIntOrNull()
                     ?: result.data["beforeY"]?.toIntOrNull()
@@ -326,8 +423,15 @@ class ResultVerifier {
                     ?: after.scrollY
                 val maxPos = result.data["maxPos"]?.toIntOrNull() ?: before.maxScrollY
                 val dir = action.arguments["direction"]?.lowercase() ?: "down"
+                val scrollStatusStr = result.data["scrollStatus"].orEmpty()
+                val scrollStatus = runCatching {
+                    de.baumann.browser.ai.model.ScrollVerificationStatus.valueOf(scrollStatusStr)
+                }.getOrNull()
                 val scrolledToTarget = result.data["scrolledToTarget"] == "true"
-                val targetVisible = result.data["targetVisible"] == "true"
+                val targetVisible = result.data["targetVisible"] == "true" ||
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
+                val occluded = result.data["occluded"] == "true" ||
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED
                 val contentExpanded = result.data["contentExpanded"] == "true" ||
                     (after.docHeight > before.docHeight + 40) ||
                     (after.maxScrollY > before.maxScrollY + 40)
@@ -339,27 +443,39 @@ class ResultVerifier {
                     dir in setOf("up", "top", "left") -> afterPos < beforePos || beforePos <= 0
                     else -> afterPos != beforePos
                 }
-                val passed = if (requestedTarget && result.data.containsKey("targetVisible")) {
-                    targetVisible
-                } else {
-                    moved
+                val passed = when {
+                    scrollStatus != null && requestedTarget ->
+                        scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED -> false
+                    requestedTarget && result.data.containsKey("targetVisible") -> targetVisible
+                    else -> moved
                 }
                 val axisLabel = result.data["axis"]?.uppercase() ?: "Y"
                 val extra = buildString {
                     if (contentExpanded) append(" [lazy-loaded]")
-                    if (scrolledToTarget) append(if (targetVisible) " [target visible]" else " [target occluded/hidden]")
+                    if (scrollStatus != null) append(" [$scrollStatus]")
+                    else if (scrolledToTarget) append(if (targetVisible) " [target visible]" else if (occluded) " [target occluded]" else " [target outside viewport]")
+                }
+                val failureCause = when {
+                    passed -> de.baumann.browser.ai.model.FailureCause.NONE
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND ->
+                        de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED ->
+                        de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OUTSIDE_VIEWPORT ->
+                        de.baumann.browser.ai.model.FailureCause.SCROLL_STUCK
+                    scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED ->
+                        de.baumann.browser.ai.model.FailureCause.SCROLL_STUCK
+                    scrolledToTarget && occluded -> de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
+                    else -> de.baumann.browser.ai.model.FailureCause.SCROLL_STUCK
                 }
                 VerificationResult(
                     passed = passed,
                     expected = if (requestedTarget) "Locate and reveal target section" else "Scroll $dir",
                     actual = "scroll$axisLabel $beforePos -> $afterPos (max=$maxPos)$extra",
-                    confidence = if (passed) 0.92f else 0.72f,
-                    retryable = !passed && !scrolledToTarget,
-                    failureCause = when {
-                        passed -> de.baumann.browser.ai.model.FailureCause.NONE
-                        scrolledToTarget && !targetVisible -> de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
-                        else -> de.baumann.browser.ai.model.FailureCause.SCROLL_STUCK
-                    },
+                    confidence = if (passed) 0.92f else 0.82f,
+                    retryable = !passed && scrollStatus != de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND && !occluded,
+                    failureCause = failureCause,
                     stateChanged = afterPos != beforePos || contentExpanded,
                     contentExpanded = contentExpanded,
                     targetVisible = targetVisible
@@ -378,20 +494,35 @@ class ResultVerifier {
             }
             BrowserOperation.RELOAD -> VerificationResult(true, "Tab reloaded", after.url.ifBlank { "Reload complete" }, 0.85f, stateChanged = true)
             BrowserOperation.NEW_TAB -> {
+                val loadStatus = result.data["loadStatus"].orEmpty()
+                val researchProgress = result.data["researchProgress"].orEmpty()
                 val errPage = result.data["errorPage"] == "true" ||
+                    loadStatus == "ERROR_PAGE" ||
                     isErrorPage(after.title.ifBlank { result.data["title"].orEmpty() }, after.url.ifBlank { result.data["url"].orEmpty() }, after.visibleText)
                 if (errPage) {
                     VerificationResult(
                         passed = false,
                         expected = "Open usable page in new tab",
-                        actual = "New tab landed on error page: ${result.data["title"]?.ifBlank { result.data["url"] } ?: after.title}",
+                        actual = "Tab opened but landed on ERROR_PAGE: ${result.data["title"]?.ifBlank { result.data["url"] } ?: after.title} (research NOT advanced; URL blocklisted)",
                         confidence = 0.94f,
                         retryable = false,
                         failureCause = de.baumann.browser.ai.model.FailureCause.NAVIGATION_CHANGED,
                         stateChanged = true
                     )
                 } else {
-                    VerificationResult(true, "Tab operation complete", result.summary, 0.9f, stateChanged = true)
+                    val progressNote = when (researchProgress) {
+                        "NEW_WORKING_SOURCE" -> "tab opened, page loaded, NOT YET INSPECTED"
+                        "ALREADY_INSPECTED" -> "tab opened, domain already inspected"
+                        "SEARCH_ENGINE" -> "tab opened on search engine (not a research source)"
+                        else -> "tab opened (${loadStatus.ifBlank { "unverified load" }})"
+                    }
+                    VerificationResult(
+                        passed = true,
+                        expected = "Tab operation complete",
+                        actual = "${result.summary} [$progressNote]",
+                        confidence = 0.9f,
+                        stateChanged = true
+                    )
                 }
             }
             BrowserOperation.SWITCH_TAB,
@@ -406,8 +537,19 @@ class ResultVerifier {
                 VerificationResult(true, "OCR text map scanned", "$count text regions found", if (count > 0) 0.92f else 0.6f)
             }
             BrowserOperation.WAIT_FOR_IDLE -> {
-                val changed = after.visibleText != before.visibleText || after.overlayFingerprint != before.overlayFingerprint || after.docHeight != before.docHeight
-                VerificationResult(true, "Wait elapsed", result.summary, 0.8f, stateChanged = changed)
+                val reason = result.data["terminationReason"].orEmpty()
+                val productive = result.data["productive"] == "true"
+                val changed = productive ||
+                    after.visibleText != before.visibleText ||
+                    after.overlayFingerprint != before.overlayFingerprint ||
+                    after.docHeight != before.docHeight
+                VerificationResult(
+                    passed = true,
+                    expected = "Wait until DOM/load settles",
+                    actual = if (reason.isNotBlank()) "Wait ended: $reason (${result.data["ms"] ?: "?"}ms)" else result.summary,
+                    confidence = if (changed) 0.9f else 0.7f,
+                    stateChanged = changed
+                )
             }
         }
     }
@@ -460,24 +602,31 @@ class ResultVerifier {
     companion object {
         private val ERROR_TITLE_PATTERNS = listOf(
             "error 400", "400 bad request", "error 403", "403 forbidden",
-            "error 404", "404 not found", "page not found",
+            "error 404", "404 not found", "404 error", "page not found",
             "error 500", "500 internal server error", "error 502", "error 503",
             "webpage not available", "can't reach this page", "err_name_not_resolved",
-            "err_connection_refused", "err_connection_timed_out"
+            "err_connection_refused", "err_connection_timed_out", "nothing here"
+        )
+
+        private val SOFT_404_BODY_PATTERNS = listOf(
+            "400. that’s an error", "400. that's an error", "the requested url /goto",
+            "couldn't find that page", "couldn’t find that page",
+            "page you're looking for", "page you’re looking for",
+            "this page does not exist", "this page doesn't exist", "this page doesn’t exist",
+            "page has been removed", "sorry, we couldn't find", "sorry, we couldn’t find"
         )
 
         fun isErrorPage(title: String, url: String, visibleText: String = ""): Boolean {
             val t = title.lowercase()
             val u = url.lowercase()
-            val body = visibleText.lowercase().take(400)
+            val body = visibleText.lowercase().take(650)
             if (u.startsWith("chrome-error://") || u.startsWith("about:neterror")) return true
             if (ERROR_TITLE_PATTERNS.any { t.contains(it) }) return true
             if (t.contains("error") && (u.contains("/goto?") || body.contains("that’s an error") || body.contains("that's an error"))) {
                 return true
             }
-            if (body.contains("400. that’s an error") || body.contains("400. that's an error") || body.contains("the requested url /goto")) {
-                return true
-            }
+            if (SOFT_404_BODY_PATTERNS.any { body.contains(it) }) return true
+            if (Regex("""\b404\b""").containsMatchIn(t)) return true
             return false
         }
     }

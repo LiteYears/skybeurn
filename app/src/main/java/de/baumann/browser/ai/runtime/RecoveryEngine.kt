@@ -20,7 +20,7 @@ import de.baumann.browser.ai.model.VerifiedActionRecord
 class RecoveryEngine(
     private val overlayController: OverlayController = OverlayController(),
     private val maxRepeatedFailuresPerState: Int = 2,
-    private val maxConsecutiveNoToolResponses: Int = 2
+    private val maxConsecutiveNoToolResponses: Int = 4
 ) {
     data class ActionSignature(
         val actionName: String,
@@ -70,6 +70,7 @@ class RecoveryEngine(
     private var consecutiveMalformedToolCount = 0
     private var lastExtractFingerprint = ""
     private var repeatedExtractCount = 0
+    private val seenExtractionHashesByHost = mutableMapOf<String, MutableSet<Int>>()
     private var consecutiveEscapeCount = 0
     private var consecutiveClickAtCount = 0
     private var consecutiveScrollFailCount = 0
@@ -92,6 +93,7 @@ class RecoveryEngine(
         consecutiveMalformedToolCount = 0
         lastExtractFingerprint = ""
         repeatedExtractCount = 0
+        seenExtractionHashesByHost.clear()
         consecutiveEscapeCount = 0
         consecutiveClickAtCount = 0
         consecutiveScrollFailCount = 0
@@ -230,15 +232,19 @@ class RecoveryEngine(
                     failedScrollTargetsOnState.add(targetKey)
                 }
             }
-            if (action.operation == BrowserOperation.EXTRACT_CONTENT && result is ActionResult.Success && verification.passed) {
+            if (isExtractionOperation(action.operation) && result is ActionResult.Success && verification.passed) {
                 val excerpt = result.data["excerpt"].orEmpty()
                 val startOff = result.data["startOffset"].orEmpty()
                 val endOff = result.data["endOffset"].orEmpty()
-                val fp = "${after.url}|$startOff-$endOff|${excerpt.hashCode()}"
-                if (excerpt.isNotBlank() && fp == lastExtractFingerprint) {
+                val host = de.baumann.browser.ai.research.ResearchOrchestrator.extractHost(after.url)
+                val normalizedHash = excerpt.replace(Regex("\\s+"), " ").trim().lowercase().take(500).hashCode()
+                val fp = "${after.url}|${action.operation.name}|$startOff-$endOff|${excerpt.hashCode()}"
+                val seenForHost = seenExtractionHashesByHost.getOrPut(host) { mutableSetOf() }
+                val alreadySeenOnHost = excerpt.isNotBlank() && !seenForHost.add(normalizedHash)
+                if (excerpt.isNotBlank() && (fp == lastExtractFingerprint || alreadySeenOnHost)) {
                     repeatedExtractCount++
                     failedActionsOnState.add(sig.key)
-                    val dupTrace = "[VERIFY] EXTRACT_CONTENT returned identical content (${excerpt.length} chars, repeat #${repeatedExtractCount + 1})."
+                    val dupTrace = "[VERIFY] ${action.operation.name} returned duplicate content on '$host' (${excerpt.length} chars, repeat #${repeatedExtractCount + 1})."
                     addTrace(dupTrace)
                     return RecoveryDecision(
                         nextState = RecoveryState.ESCALATING_STRATEGY,
@@ -247,8 +253,8 @@ class RecoveryEngine(
                         shouldRefreshState = false,
                         shouldRetrySameAction = false,
                         shouldDeduplicate = true,
-                        guidance = "Repeated identical DOM extraction detected (${excerpt.length} chars, offset ${startOff.ifBlank { "0" }}). " +
-                            "Use a specific `query`/`heading` parameter, paginate with `offset=${result.data["endOffset"]?.toIntOrNull() ?: excerpt.length}`, or navigate to the next source.",
+                        guidance = "STOP re-extracting '$host' — identical content already read (${excerpt.length} chars, repeat #${repeatedExtractCount + 1}). " +
+                            "Switch to an uninspected tab or open a NEW untouched domain from UNVISITED CANDIDATE URLs via `new_tab`.",
                         traceLines = listOf(dupTrace)
                     )
                 } else {
@@ -369,6 +375,71 @@ class RecoveryEngine(
             )
         }
 
+        // Handle scroll outcomes cleanly using granular ScrollVerificationStatus BEFORE generic ELEMENT_NOT_FOUND fallback.
+        if (action is AgentAction.Browser && action.operation == BrowserOperation.SCROLL) {
+            val scrollStatus = when (result) {
+                is ActionResult.Success -> result.data["scrollStatus"].orEmpty()
+                else -> ""
+            }
+            val headingOrTarget = action.arguments["heading"] ?: action.arguments["targetText"]
+
+            if (scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND.name && !headingOrTarget.isNullOrBlank()) {
+                val findAction = AgentAction.Browser(
+                    BrowserOperation.FIND_IN_DOCUMENT,
+                    mapOf("query" to headingOrTarget.take(120))
+                )
+                return RecoveryDecision(
+                    nextState = RecoveryState.ESCALATING_STRATEGY,
+                    failureCause = FailureCause.ELEMENT_NOT_FOUND,
+                    recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
+                    shouldRefreshState = false,
+                    shouldRetrySameAction = false,
+                    shouldDeduplicate = true,
+                    autoRecoveryAction = findAction,
+                    guidance = "Target '$headingOrTarget' was not found in DOM (not an overlay issue). Pivoting to `find_in_document` keyword search.",
+                    traceLines = traces
+                )
+            }
+
+            if (scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OUTSIDE_VIEWPORT.name) {
+                return RecoveryDecision(
+                    nextState = RecoveryState.ESCALATING_STRATEGY,
+                    failureCause = FailureCause.SCROLL_STUCK,
+                    recommendedStrategy = EscalationStrategy.DOM_OVERLAY_INSPECTION,
+                    shouldRefreshState = true,
+                    shouldRetrySameAction = false,
+                    shouldDeduplicate = false,
+                    guidance = "Target exists in DOM but remains outside viewport (not an overlay occlusion). Try scrolling the specific container or using `find_in_document` / `extract_element`.",
+                    traceLines = traces
+                )
+            }
+
+            if (scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED.name ||
+                cause == FailureCause.OVERLAY_BLOCKING
+            ) {
+                if (!headingOrTarget.isNullOrBlank()) {
+                    val extractAction = AgentAction.Browser(
+                        BrowserOperation.EXTRACT_CONTENT,
+                        mapOf("query" to headingOrTarget.take(120), "scope" to "section")
+                    )
+                    val alreadyTriedExtract = signatureOf(extractAction).key in failedActionsOnState
+                    if (!alreadyTriedExtract) {
+                        return RecoveryDecision(
+                            nextState = RecoveryState.ESCALATING_STRATEGY,
+                            failureCause = cause,
+                            recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
+                            shouldRefreshState = true,
+                            shouldRetrySameAction = false,
+                            shouldDeduplicate = true,
+                            autoRecoveryAction = extractAction,
+                            guidance = "Target '$headingOrTarget' is actually occluded by an overlay. Switching directly to routed DOM extraction instead of repeating scroll.",
+                            traceLines = traces
+                        )
+                    }
+                }
+            }
+        }
+
         // Handle stale element -> force refresh
         if (cause == FailureCause.STALE_ELEMENT || cause == FailureCause.ELEMENT_NOT_FOUND) {
             state = RecoveryState.REFRESHING_STATE
@@ -384,35 +455,25 @@ class RecoveryEngine(
             )
         }
 
-        // Handle scroll to target blocked by overlay when no dismiss plan took over
-        if (action is AgentAction.Browser &&
-            action.operation == BrowserOperation.SCROLL &&
-            cause == FailureCause.OVERLAY_BLOCKING
+        // Handle GO_BACK blocked because of scroll state -> direct to restore_scroll
+        if (action is AgentAction.Browser && action.operation == BrowserOperation.GO_BACK &&
+            result is ActionResult.Failed &&
+            result.reason.contains("restore_scroll", ignoreCase = true)
         ) {
-            val headingOrTarget = action.arguments["heading"] ?: action.arguments["targetText"]
-            if (!headingOrTarget.isNullOrBlank()) {
-                val extractAction = AgentAction.Browser(
-                    BrowserOperation.EXTRACT_CONTENT,
-                    mapOf("query" to headingOrTarget.take(120), "scope" to "section")
-                )
-                val alreadyTriedExtract = signatureOf(extractAction).key in failedActionsOnState
-                if (!alreadyTriedExtract) {
-                    return RecoveryDecision(
-                        nextState = RecoveryState.ESCALATING_STRATEGY,
-                        failureCause = cause,
-                        recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
-                        shouldRefreshState = true,
-                        shouldRetrySameAction = false,
-                        shouldDeduplicate = true,
-                        autoRecoveryAction = extractAction,
-                        guidance = "Target '$headingOrTarget' is occluded by an overlay. Switching directly to DOM section extraction instead of repeating scroll.",
-                        traceLines = traces
-                    )
-                }
-            }
+            return RecoveryDecision(
+                nextState = RecoveryState.ESCALATING_STRATEGY,
+                failureCause = FailureCause.POLICY_REJECTED,
+                recommendedStrategy = EscalationStrategy.DOM_OVERLAY_INSPECTION,
+                shouldRefreshState = false,
+                shouldRetrySameAction = false,
+                shouldDeduplicate = true,
+                autoRecoveryAction = AgentAction.Browser(BrowserOperation.RESTORE_SCROLL, emptyMap()),
+                guidance = "GO_BACK is not allowed to recover from scrolling. Restoring scroll position via `restore_scroll`.",
+                traceLines = traces
+            )
         }
 
-        // Handle stuck scroll -> switch to heading/targetText or extract_content
+        // Handle stuck scroll -> switch to keyword search or extract_page_content
         if (cause == FailureCause.SCROLL_STUCK && consecutiveScrollFailCount >= 2) {
             return RecoveryDecision(
                 nextState = RecoveryState.ESCALATING_STRATEGY,
@@ -420,7 +481,7 @@ class RecoveryEngine(
                 recommendedStrategy = EscalationStrategy.DIRECT_DOM_EXTRACTION,
                 shouldRefreshState = true,
                 shouldDeduplicate = true,
-                guidance = "Scroll made no progress (${consecutiveScrollFailCount}x). Check nested [SCROLL-ID] containers, use `scroll(targetText=...)` or `scroll(heading=...)`, or call `extract_content`.",
+                guidance = "Scroll made no progress (${consecutiveScrollFailCount}x). Check nested [SCROLL-ID] containers, or switch to `find_in_document` / `extract_page_content`.",
                 traceLines = traces
             )
         }
@@ -473,7 +534,7 @@ class RecoveryEngine(
         val repeatedThought = normalizedThought.isNotEmpty() && normalizedThought == lastNoToolThought
         lastNoToolThought = normalizedThought
 
-        val line = "[STATE] Tool-free response #$consecutiveNoToolCount${if (repeatedThought) " (repeated reasoning)" else ""}."
+        val line = "[TOOL_FREE_TURN] Tool-free planner response #$consecutiveNoToolCount${if (repeatedThought) " (repeated reasoning)" else ""}."
         addTrace(line)
 
         // First stall: if a blocking overlay is present, deterministically run OverlayController!
@@ -539,10 +600,29 @@ class RecoveryEngine(
         addTrace("[API_ERROR] ${codePart}planner failure #$consecutiveApiErrorCount: ${reason.take(80)}")
     }
 
+    /**
+     * Records a malformed/unsupported tool call without counting it as a tool-free reasoning turn.
+     */
     fun onMalformedToolCall(detail: String) {
         consecutiveMalformedToolCount++
         addTrace("[MALFORMED_TOOL] #$consecutiveMalformedToolCount: ${detail.take(80)}")
     }
+
+    /**
+     * Called whenever a real browser operation (including deterministic recovery) executes,
+     * ensuring StallGuard reflects actual task execution rather than isolated response fragments.
+     */
+    fun onBrowserOperationActive() {
+        if (consecutiveNoToolCount > 0 || lastNoToolThought.isNotEmpty()) {
+            addTrace("[BROWSER_OP_ACTIVE] Resetting StallGuard counter (was $consecutiveNoToolCount).")
+        }
+        consecutiveNoToolCount = 0
+        lastNoToolThought = ""
+    }
+
+    fun getConsecutiveNoToolCount(): Int = consecutiveNoToolCount
+
+    fun getConsecutiveMalformedToolCount(): Int = consecutiveMalformedToolCount
 
     fun isBlockedScrollTarget(action: AgentAction, snapshot: DomSnapshot): Boolean {
         if (action !is AgentAction.Browser || action.operation != BrowserOperation.SCROLL) return false
@@ -558,6 +638,15 @@ class RecoveryEngine(
         consecutiveApiErrorCount = 0
         consecutiveMalformedToolCount = 0
     }
+
+    private fun isExtractionOperation(op: BrowserOperation): Boolean = op in setOf(
+        BrowserOperation.EXTRACT_CONTENT,
+        BrowserOperation.EXTRACT_SECTION,
+        BrowserOperation.EXTRACT_PAGE_CONTENT,
+        BrowserOperation.EXTRACT_ELEMENT,
+        BrowserOperation.FIND_IN_DOCUMENT,
+        BrowserOperation.FIND_HEADING
+    )
 
     /**
      * Builds the compact structured task state injected into the planner prompt so the
@@ -637,7 +726,12 @@ class RecoveryEngine(
             BrowserOperation.CLICK_AT -> EscalationStrategy.VISUAL_TARGETING
             BrowserOperation.CLICK_ELEMENT ->
                 if (before.blockingOverlays.isNotEmpty()) EscalationStrategy.ACCESSIBLE_ROLE_LOOKUP else null
-            BrowserOperation.EXTRACT_CONTENT -> EscalationStrategy.DIRECT_DOM_EXTRACTION
+            BrowserOperation.EXTRACT_CONTENT,
+            BrowserOperation.EXTRACT_SECTION,
+            BrowserOperation.EXTRACT_PAGE_CONTENT,
+            BrowserOperation.EXTRACT_ELEMENT,
+            BrowserOperation.FIND_IN_DOCUMENT,
+            BrowserOperation.FIND_HEADING -> EscalationStrategy.DIRECT_DOM_EXTRACTION
             else -> null
         }
     }

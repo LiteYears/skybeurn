@@ -81,6 +81,14 @@ enum class BrowserOperation {
     OCR_SCREEN,
     DISMISS_OVERLAY,
     EXTRACT_CONTENT,
+    FIND_IN_DOCUMENT,
+    FIND_HEADING,
+    EXTRACT_SECTION,
+    EXTRACT_ELEMENT,
+    EXTRACT_PAGE_CONTENT,
+    RESTORE_SCROLL,
+    RECORD_PRODUCT_SPEC,
+    GET_RESEARCH_STATUS,
     WAIT_FOR_IDLE
 }
 
@@ -260,7 +268,39 @@ object ActionArgumentValidator {
                     else -> null
                 }
             }
-            BrowserOperation.EXTRACT_CONTENT -> null
+            BrowserOperation.EXTRACT_CONTENT,
+            BrowserOperation.EXTRACT_PAGE_CONTENT -> null
+            BrowserOperation.FIND_IN_DOCUMENT -> {
+                val q = (action.arguments["query"] ?: action.arguments["keywords"]).orEmpty().trim()
+                if (q.isEmpty()) "find_in_document requires a non-empty query" else null
+            }
+            BrowserOperation.FIND_HEADING -> {
+                val h = (action.arguments["heading"] ?: action.arguments["query"]).orEmpty().trim()
+                if (h.isEmpty()) "find_heading requires a non-empty heading query" else null
+            }
+            BrowserOperation.EXTRACT_SECTION -> {
+                val h = (action.arguments["heading"] ?: action.arguments["query"]).orEmpty().trim()
+                if (h.isEmpty()) "extract_section requires a non-empty heading name" else null
+            }
+            BrowserOperation.EXTRACT_ELEMENT -> {
+                val hasId = action.arguments["elementId"]?.toIntOrNull() != null
+                val hasSelector = !action.arguments["selector"].isNullOrBlank()
+                if (!hasId && !hasSelector) {
+                    "extract_element requires an elementId or CSS selector"
+                } else null
+            }
+            BrowserOperation.RESTORE_SCROLL -> {
+                val yStr = action.arguments["scrollY"]
+                if (yStr != null && yStr.toIntOrNull() == null) "scrollY must be an integer" else null
+            }
+            BrowserOperation.RECORD_PRODUCT_SPEC -> {
+                val product = action.arguments["product"].orEmpty().trim()
+                val field = action.arguments["field"].orEmpty().trim()
+                if (product.isEmpty() || field.isEmpty()) {
+                    "record_product_spec requires product and field arguments"
+                } else null
+            }
+            BrowserOperation.GET_RESEARCH_STATUS -> null
             BrowserOperation.WAIT_FOR_IDLE -> {
                 val ms = action.arguments["ms"]?.toLongOrNull() ?: 800L
                 if (ms < 0L || ms > 10_000L) "wait ms must be between 0 and 10000" else null

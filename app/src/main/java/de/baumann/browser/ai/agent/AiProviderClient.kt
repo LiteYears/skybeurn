@@ -47,6 +47,8 @@ class AiProviderClient(
         planNotes: String = "",
         visitedUrls: List<String> = emptyList(),
         structuredState: de.baumann.browser.ai.model.StructuredTaskState? = null,
+        ledger: de.baumann.browser.ai.model.TaskExecutionLedger? = null,
+        budgetSummary: String? = null,
         forceToolChoice: Boolean = false,
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
@@ -61,7 +63,9 @@ class AiProviderClient(
                 loopWarning = loopWarning,
                 planNotes = planNotes,
                 visitedUrls = visitedUrls,
-                structuredState = structuredState
+                structuredState = structuredState,
+                ledger = ledger,
+                budgetSummary = budgetSummary
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
@@ -300,7 +304,7 @@ class AiProviderClient(
             .put("messages", messages)
             .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
             .put("temperature", 0.15)
-            .put("max_tokens", 850)
+            .put("max_tokens", 1600)
             .put("stream", true)
 
         if (!omitToolChoice) {
@@ -410,6 +414,7 @@ class AiProviderClient(
         val reasoningBuf = StringBuilder()
         val toolNames = linkedMapOf<Int, StringBuilder>()
         val toolArgs = linkedMapOf<Int, StringBuilder>()
+        var finishReason = ""
 
         reader.forEachLine { line ->
             val trimmed = line.trim()
@@ -419,6 +424,10 @@ class AiProviderClient(
 
             val chunk = runCatching { JSONObject(data) }.getOrNull() ?: return@forEachLine
             val choice = chunk.optJSONArray("choices")?.optJSONObject(0) ?: return@forEachLine
+            val fr = choice.optString("finish_reason", "")
+            if (fr.isNotEmpty() && fr != "null") {
+                finishReason = fr
+            }
             val delta = choice.optJSONObject("delta") ?: return@forEachLine
 
             val reasoningPiece = delta.optString("reasoning_content", "")
@@ -451,9 +460,9 @@ class AiProviderClient(
             }
         }
 
-        val firstIndex = toolNames.entries.firstOrNull { it.value.isNotBlank() }?.key
+        val firstIndex = toolNames.entries.firstOrNull { it.value.toString().trim().isNotEmpty() }?.key
         val resolvedName = firstIndex?.let { toolNames[it]?.toString()?.trim() }.orEmpty()
-        val resolvedArgs = firstIndex?.let { toolArgs[it]?.toString()?.trim() }.orEmpty()
+        val resolvedArgs = firstIndex?.let { toolArgs[it]?.toString() }.orEmpty().trim()
         val combinedContent = contentBuf.toString().trim()
         val resolvedThought = combinedContent.ifBlank { reasoningBuf.toString().trim() }
 
@@ -461,7 +470,8 @@ class AiProviderClient(
             contentText = combinedContent,
             toolName = resolvedName,
             toolArgsJson = resolvedArgs,
-            thoughtOverride = resolvedThought
+            thoughtOverride = resolvedThought,
+            finishReason = finishReason
         )
     }
 
@@ -469,6 +479,7 @@ class AiProviderClient(
         val root = JSONObject(rawJson)
         val choice = root.optJSONArray("choices")?.optJSONObject(0)
             ?: throw IllegalStateException("No choices returned by AI endpoint")
+        val finishReason = choice.optString("finish_reason", "").let { if (it == "null") "" else it }
         val message = choice.optJSONObject("message") ?: JSONObject()
         val contentText = message.optString("content", "").let { if (it == "null") "" else it.trim() }
         val reasoningText = message.optString("reasoning_content", "").let { if (it == "null") "" else it.trim() }
@@ -483,7 +494,8 @@ class AiProviderClient(
             contentText = contentText,
             toolName = toolName,
             toolArgsJson = toolArgsJson,
-            thoughtOverride = contentText.ifBlank { reasoningText }
+            thoughtOverride = contentText.ifBlank { reasoningText },
+            finishReason = finishReason
         )
     }
 
@@ -491,17 +503,20 @@ class AiProviderClient(
         contentText: String,
         toolName: String,
         toolArgsJson: String,
-        thoughtOverride: String = contentText
+        thoughtOverride: String = contentText,
+        finishReason: String = ""
     ): PlannedTurn {
         if (toolName.isBlank()) {
+            val truncated = finishReason.equals("length", ignoreCase = true)
             // Never assume a task is finished just because the model emitted plain text.
-            // Ask the runner to nudge the model to emit an explicit tool call (or complete_task).
+            // Mark wasTruncated so StallGuard does not blame token-truncated reasoning turns.
             return PlannedTurn(
                 thought = thoughtOverride,
                 assistantMessage = contentText,
                 isComplete = false,
                 completionSummary = "",
-                needsToolNudge = true
+                needsToolNudge = true,
+                wasTruncated = truncated
             )
         }
 
@@ -570,6 +585,14 @@ class AiProviderClient(
             "ocr_screen" -> AgentAction.Browser(BrowserOperation.OCR_SCREEN, args)
             "dismiss_overlay" -> AgentAction.Browser(BrowserOperation.DISMISS_OVERLAY, args)
             "extract_content" -> AgentAction.Browser(BrowserOperation.EXTRACT_CONTENT, args)
+            "find_in_document" -> AgentAction.Browser(BrowserOperation.FIND_IN_DOCUMENT, args)
+            "find_heading" -> AgentAction.Browser(BrowserOperation.FIND_HEADING, args)
+            "extract_section" -> AgentAction.Browser(BrowserOperation.EXTRACT_SECTION, args)
+            "extract_element" -> AgentAction.Browser(BrowserOperation.EXTRACT_ELEMENT, args)
+            "extract_page_content" -> AgentAction.Browser(BrowserOperation.EXTRACT_PAGE_CONTENT, args)
+            "restore_scroll" -> AgentAction.Browser(BrowserOperation.RESTORE_SCROLL, args)
+            "record_product_spec" -> AgentAction.Browser(BrowserOperation.RECORD_PRODUCT_SPEC, args)
+            "get_research_status" -> AgentAction.Browser(BrowserOperation.GET_RESEARCH_STATUS, args)
             "wait_for_idle" -> AgentAction.Browser(BrowserOperation.WAIT_FOR_IDLE, args)
 
             "list_launchable_apps" -> AgentAction.Device(DeviceCapability.LIST_LAUNCHABLE_APPS, args)

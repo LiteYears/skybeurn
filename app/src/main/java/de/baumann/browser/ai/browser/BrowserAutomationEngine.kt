@@ -40,7 +40,9 @@ class BrowserAutomationEngine(
     private val cursorProvider: () -> CursorController? = { null },
     private val isCursorEnabled: () -> Boolean = { true },
     private val typingSpeedProvider: () -> TypingSpeed = { TypingSpeed.NATURAL },
-    private val onStateInvalidated: (de.baumann.browser.ai.model.InvalidationReason) -> Unit = {}
+    private val onStateInvalidated: (de.baumann.browser.ai.model.InvalidationReason) -> Unit = {},
+    private val navigationTracker: TabNavigationTracker = TabNavigationTracker(),
+    private val researchOrchestrator: de.baumann.browser.ai.research.ResearchOrchestrator? = null
 ) : BrowserActionExecutor {
 
     override suspend fun execute(action: AgentAction.Browser): ActionResult {
@@ -98,12 +100,48 @@ class BrowserAutomationEngine(
                 labelMatch = action.arguments["label"],
                 cursor = cursor
             )
-            BrowserOperation.EXTRACT_CONTENT -> extractContent(
+            BrowserOperation.EXTRACT_CONTENT -> extractContentRouted(
                 query = action.arguments["query"] ?: action.arguments["section"] ?: action.arguments["heading"],
+                explicitScope = action.arguments["scope"],
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                selector = action.arguments["selector"],
                 offset = action.arguments["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
                 maxChars = action.arguments["maxChars"]?.toIntOrNull()?.coerceIn(200, 8000) ?: 3600,
                 cursor = cursor
             )
+            BrowserOperation.FIND_IN_DOCUMENT -> findInDocument(
+                query = (action.arguments["query"] ?: action.arguments["keywords"]).orEmpty(),
+                maxMatches = action.arguments["maxMatches"]?.toIntOrNull()?.coerceIn(1, 20) ?: 8,
+                maxChars = action.arguments["maxChars"]?.toIntOrNull()?.coerceIn(200, 8000) ?: 3600,
+                cursor = cursor
+            )
+            BrowserOperation.FIND_HEADING -> findHeading(
+                heading = (action.arguments["heading"] ?: action.arguments["query"]).orEmpty(),
+                cursor = cursor
+            )
+            BrowserOperation.EXTRACT_SECTION -> extractSection(
+                heading = (action.arguments["heading"] ?: action.arguments["query"]).orEmpty(),
+                offset = action.arguments["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                maxChars = action.arguments["maxChars"]?.toIntOrNull()?.coerceIn(200, 8000) ?: 3600,
+                cursor = cursor
+            )
+            BrowserOperation.EXTRACT_ELEMENT -> extractElement(
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                selector = action.arguments["selector"],
+                maxChars = action.arguments["maxChars"]?.toIntOrNull()?.coerceIn(200, 8000) ?: 3600,
+                cursor = cursor
+            )
+            BrowserOperation.EXTRACT_PAGE_CONTENT -> extractPageContent(
+                offset = action.arguments["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                maxChars = action.arguments["maxChars"]?.toIntOrNull()?.coerceIn(200, 8000) ?: 3600,
+                cursor = cursor
+            )
+            BrowserOperation.RESTORE_SCROLL -> restoreScroll(
+                explicitScrollY = action.arguments["scrollY"]?.toIntOrNull(),
+                cursor = cursor
+            )
+            BrowserOperation.RECORD_PRODUCT_SPEC -> recordProductSpec(action.arguments)
+            BrowserOperation.GET_RESEARCH_STATUS -> getResearchStatus()
             BrowserOperation.GO_BACK -> historyAction(forward = false, cursor = cursor)
             BrowserOperation.GO_FORWARD -> historyAction(forward = true, cursor = cursor)
             BrowserOperation.RELOAD -> reload(cursor)
@@ -113,13 +151,26 @@ class BrowserAutomationEngine(
             BrowserOperation.LIST_TABS -> listTabs()
             BrowserOperation.CAPTURE_SCREENSHOT -> captureScreenshot()
             BrowserOperation.OCR_SCREEN -> ocrScreen(cursor)
-            BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 600L)
+            BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 1500L)
+        }
+        // Keep per-tab scroll vs navigation flag accurate.
+        // Read-only observation/extraction/wait ops MUST NOT clear scroll state so GO_BACK stays guarded.
+        val activeIdx = activeTabIndex()
+        when (action.operation) {
+            BrowserOperation.CLICK_ELEMENT,
+            BrowserOperation.CLICK_AT,
+            BrowserOperation.FILL_FIELD,
+            BrowserOperation.SELECT_OPTION,
+            BrowserOperation.PRESS_ENTER,
+            BrowserOperation.PRESS_KEY,
+            BrowserOperation.DISMISS_OVERLAY -> navigationTracker.recordNonScrollAction(activeIdx)
+            else -> Unit
         }
         // Explicitly invalidate cached browser state after any layout/navigation/input action.
         when (action.operation) {
             BrowserOperation.NAVIGATE, BrowserOperation.GO_BACK, BrowserOperation.GO_FORWARD, BrowserOperation.RELOAD ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.NAVIGATION)
-            BrowserOperation.SCROLL ->
+            BrowserOperation.SCROLL, BrowserOperation.RESTORE_SCROLL ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.SCROLL)
             BrowserOperation.CLICK_ELEMENT, BrowserOperation.CLICK_AT ->
                 onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.CLICK)
@@ -136,6 +187,9 @@ class BrowserAutomationEngine(
         return result
     }
 
+    private fun activeTabIndex(): Int =
+        runCatching { tabBridge.listTabs().firstOrNull { it.isActive }?.index ?: 0 }.getOrDefault(0)
+
     private suspend fun navigate(rawUrl: String, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
@@ -151,15 +205,45 @@ class BrowserAutomationEngine(
         waitForPageSettle(webView, maxWaitMs = 5200L)
         val afterUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
         val afterTitle = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
-        val isErr = de.baumann.browser.ai.verification.ResultVerifier.isErrorPage(afterTitle, afterUrl)
+        val bodySnippet = readBodySnippet(webView)
+        val isErr = de.baumann.browser.ai.verification.ResultVerifier.isErrorPage(afterTitle, afterUrl, bodySnippet)
         return if (isErr) {
-            ActionResult.Failed("Navigation landed on error page: '${afterTitle.ifBlank { afterUrl }}' ($afterUrl)")
+            val errReason = afterTitle.ifBlank { "ERROR_PAGE" }
+            researchOrchestrator?.recordDeadUrl(target, errReason)
+            if (afterUrl.isNotBlank() && afterUrl != target) {
+                researchOrchestrator?.recordDeadUrl(afterUrl, errReason)
+            }
+            ActionResult.Failed("Navigation landed on error page: '$errReason' ($afterUrl). URL added to dead-URL blocklist — pick an alternative source.")
         } else {
+            val tabIdx = activeTabIndex()
+            val progressTag = classifyResearchProgress(afterUrl)
+            navigationTracker.recordNavigation(tabIdx, afterUrl)
+            researchOrchestrator?.recordSourceVisited(afterUrl, afterTitle, tabIdx)
+            val loadStatus = if (bodySnippet.length < 40) "EMPTY_OR_BLOCKED" else "LOADED_OK"
             ActionResult.Success(
-                summary = "Navigated to $afterUrl (${afterTitle.ifBlank { "Untitled" }})",
-                data = mapOf("targetUrl" to target, "url" to afterUrl, "title" to afterTitle, "errorPage" to "false")
+                summary = "Navigated to $afterUrl (${afterTitle.ifBlank { "Untitled" }}) [$loadStatus, $progressTag]",
+                data = mapOf(
+                    "targetUrl" to target,
+                    "url" to afterUrl,
+                    "title" to afterTitle,
+                    "errorPage" to "false",
+                    "loadStatus" to loadStatus,
+                    "researchProgress" to progressTag
+                )
             )
         }
+    }
+
+    private suspend fun readBodySnippet(webView: WebView): String =
+        withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, "(document.body && document.body.innerText ? document.body.innerText : '').replace(/\\s+/g,' ').trim().slice(0, 650)")
+        }?.trim('"').orEmpty()
+
+    private fun classifyResearchProgress(url: String): String {
+        val orch = researchOrchestrator ?: return "LOADED"
+        val host = de.baumann.browser.ai.research.ResearchOrchestrator.extractHost(url)
+        if (host.isBlank() || orch.isSearchEngineUrl(url, host)) return "SEARCH_ENGINE"
+        return if (host in orch.ledger.inspectedHosts) "ALREADY_INSPECTED" else "NEW_WORKING_SOURCE"
     }
 
     private suspend fun readPage(cursor: CursorController?): ActionResult {
@@ -421,21 +505,18 @@ class BrowserAutomationEngine(
             evalJson(webView, clearJs)
         }
 
-        // 3. Human-like character-by-character typing (with safe chunking for long blobs or INSTANT mode).
+        // 3. Unicode code-point-safe typing with exact value tracking (no dropped surrogate pairs or chars).
         val useInstant = speed == TypingSpeed.INSTANT || text.isEmpty()
         if (useInstant) {
             val q = JSONObject.quote(text)
             evalJson(webView, buildInsertChunkScript(q))
         } else {
-            val maxCharByChar = 110
-            val chunkSize = if (text.length > maxCharByChar) (text.length / 45).coerceAtLeast(3) else 1
-            var idx = 0
-            while (idx < text.length) {
-                val end = (idx + chunkSize).coerceAtMost(text.length)
-                val piece = text.substring(idx, end)
+            val chunks = BrowserActionHelpers.chunkForTyping(text)
+            for (idx in chunks.indices) {
+                val piece = chunks[idx]
                 val quotedPiece = JSONObject.quote(piece)
                 evalJson(webView, buildInsertChunkScript(quotedPiece))
-                if (end < text.length) {
+                if (idx < chunks.lastIndex) {
                     val lastChar = piece.last()
                     val baseDelay = Random.nextLong(speed.minCharDelayMs, speed.maxCharDelayMs + 1)
                     val extra = when {
@@ -446,22 +527,50 @@ class BrowserAutomationEngine(
                     }
                     delay(baseDelay + extra)
                 }
-                idx = end
             }
         }
 
         cursor?.setTypingIndicator(false)
 
-        // 4. Fire change event, check DOM match & dynamic form validation, optionally submit.
+        // 4. Fire change event, verify exact value (with 1 atomic resync fallback if reactive JS truncated),
+        //    and NEVER submit if the final value does not match expected!
         val expectedQuoted = JSONObject.quote(text)
         val finishScript = """
 (function() {
   var el = window.__skyTypingTarget;
   if (!el) return JSON.stringify({ ok: false, reason: 'Field lost during typing' });
   var expected = $expectedQuoted;
+  function readVal() {
+    return el.isContentEditable ? (el.textContent || '') : (el.value || '');
+  }
+  function setAtomicVal(val) {
+    if (el.isContentEditable) {
+      el.textContent = val;
+    } else {
+      var tag = (el.tagName || '').toLowerCase();
+      var proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (setter && setter.set) setter.set.call(el, val);
+      else el.value = val;
+    }
+    try {
+      el.dispatchEvent(new InputEvent('input', { data: val, inputType: 'insertReplacementText', bubbles: true }));
+    } catch (_) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  var currentVal = readVal();
+  var matches = ${if (clearFirst) "currentVal === expected" else "currentVal.indexOf(expected) >= 0"};
+  var resynced = false;
+  if (!matches && ${if (clearFirst) "true" else "false"}) {
+    setAtomicVal(expected);
+    currentVal = readVal();
+    matches = currentVal === expected;
+    resynced = true;
+  }
+
   el.dispatchEvent(new Event('change', { bubbles: true }));
-  var currentVal = el.isContentEditable ? (el.textContent || '') : (el.value || '');
-  var matched = ${if (clearFirst) "currentVal === expected" else "currentVal.indexOf(expected) >= 0"};
   var validationError = '';
   try {
     if (el.getAttribute('aria-invalid') === 'true' || (el.willValidate && el.checkValidity && !el.checkValidity())) {
@@ -477,46 +586,81 @@ class BrowserAutomationEngine(
       }
     } catch (_) {}
   }
+
   var submitted = false;
+  var submitBlocked = false;
   if (${if (submit) "true" else "false"}) {
-    var evOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
-    el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
-    el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
-    if (el.form) {
-      if (typeof el.form.requestSubmit === 'function') {
-        try { el.form.requestSubmit(); } catch (_) { el.form.submit(); }
-      } else {
-        el.form.submit();
+    if (matches && !validationError) {
+      var evOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      el.dispatchEvent(new KeyboardEvent('keydown', evOpts));
+      el.dispatchEvent(new KeyboardEvent('keypress', evOpts));
+      el.dispatchEvent(new KeyboardEvent('keyup', evOpts));
+      if (el.form) {
+        if (typeof el.form.requestSubmit === 'function') {
+          try { el.form.requestSubmit(); } catch (_) { el.form.submit(); }
+        } else {
+          el.form.submit();
+        }
       }
+      submitted = true;
+    } else {
+      submitBlocked = true;
     }
-    submitted = true;
   }
   window.__skyTypingTarget = null;
-  return JSON.stringify({ ok: true, matched: matched, validationError: validationError, submitted: submitted });
+  return JSON.stringify({
+    ok: true,
+    matched: matches,
+    actualValue: ${if (isSensitive) "''" else "currentVal"},
+    actualLength: currentVal.length,
+    expectedLength: expected.length,
+    resynced: resynced,
+    validationError: validationError,
+    submitted: submitted,
+    submitBlocked: submitBlocked
+  });
 })();
 """
         val res = evalJson(webView, finishScript)
         return if (res?.optBoolean("ok") == true) {
-            if (submit) {
+            val submitted = res.optBoolean("submitted", false)
+            if (submitted) {
                 delay(260L)
                 waitForPageSettle(webView, maxWaitMs = 3000L)
             }
-            val matched = res.optBoolean("matched", false)
+            val actualValue = if (isSensitive) "" else res.optString("actualValue", "")
+            val actualLength = res.optInt("actualLength", if (isSensitive) text.length else actualValue.length)
+            val fillCheck = if (isSensitive) {
+                BrowserActionHelpers.FillVerification(
+                    matched = res.optBoolean("matched", false),
+                    truncated = actualLength < text.length,
+                    expectedLength = text.length,
+                    actualLength = actualLength,
+                    shouldAllowSubmit = res.optBoolean("matched", false)
+                )
+            } else {
+                BrowserActionHelpers.verifyFillResult(text, actualValue, clearFirst)
+            }
             val validationErr = res.optString("validationError", "")
-            val submitted = res.optBoolean("submitted", false)
-            val shown = if (isSensitive) "••••••" else text.take(40)
+            val submitBlocked = res.optBoolean("submitBlocked", false)
+            val shown = if (isSensitive) "••••••" else actualValue.ifEmpty { text }
             val suffix = buildString {
                 if (submitted) append(" & submitted")
+                if (submitBlocked) append(" [submit blocked: value mismatch]")
                 if (validationErr.isNotBlank()) append(" [validation: $validationErr]")
             }
             ActionResult.Success(
                 summary = "Typed '$shown' into '$fieldLabel'$suffix",
                 data = mapOf(
                     "label" to fieldLabel,
-                    "valueMatched" to matched.toString(),
+                    "valueMatched" to fillCheck.matched.toString(),
+                    "truncated" to fillCheck.truncated.toString(),
+                    "expectedLength" to fillCheck.expectedLength.toString(),
+                    "actualLength" to fillCheck.actualLength.toString(),
+                    "typedText" to (if (isSensitive) "" else actualValue),
                     "sensitive" to isSensitive.toString(),
                     "submitted" to submitted.toString(),
+                    "submitBlocked" to submitBlocked.toString(),
                     "validationError" to validationErr
                 )
             )
@@ -764,40 +908,90 @@ class BrowserAutomationEngine(
 })();
 """
             val found = evalJson(webView, findAndScroll)
-            if (found?.optBoolean("ok") == true) {
-                cursor?.playScroll(dir)
-                delay(180L)
-                // Re-measure target after potential dynamic layout shift and verify visibility/occlusion
-                val verifyJs = """
+            if (found == null) {
+                return ActionResult.Success(
+                    summary = "Scroll execution failed while locating '$sectionQuery'",
+                    data = mapOf(
+                        "direction" to dir,
+                        "scrollStatus" to de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED.name,
+                        "targetExists" to "false",
+                        "targetVisible" to "false",
+                        "scrolledToTarget" to "false"
+                    )
+                )
+            }
+            if (!found.optBoolean("ok")) {
+                // Never silently fall through to a generic window scroll when an explicit target does not exist!
+                val curUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+                return ActionResult.Success(
+                    summary = "Target '$sectionQuery' not found in DOM (${de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND.name})",
+                    data = mapOf(
+                        "direction" to dir,
+                        "url" to curUrl,
+                        "scrollStatus" to de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND.name,
+                        "targetExists" to "false",
+                        "targetVisible" to "false",
+                        "scrolledToTarget" to "false",
+                        "occluded" to "false",
+                        "viewportIntersection" to "false"
+                    )
+                )
+            }
+
+            cursor?.playScroll(dir)
+            delay(180L)
+            // Separate visibility verification measuring target rect, viewport intersection, and overlay intersection.
+            val verifyJs = """
 (function() {
   var el = window.__skyScrollTarget;
-  if (!el) return JSON.stringify({ visible: false, afterY: Math.round(window.scrollY || 0) });
-  var r = el.getBoundingClientRect();
+  var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
   var vw = window.innerWidth || 1;
   var vh = window.innerHeight || 1;
-  var inVp = r.bottom >= 0 && r.top <= vh && r.right >= 0 && r.left <= vw;
-  var cx = Math.max(1, Math.min(vw - 1, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));
-  var cy = Math.max(1, Math.min(vh - 1, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));
-  var hit = document.elementFromPoint ? document.elementFromPoint(cx, cy) : null;
+  if (!el || !el.isConnected) {
+    return JSON.stringify({
+      targetExists: false,
+      inVp: false,
+      vpRatio: 0,
+      occluded: false,
+      occludedBy: '',
+      afterY: Math.round(window.scrollY || 0),
+      maxY: Math.max(0, Math.round(docH - vh))
+    });
+  }
+  var r = el.getBoundingClientRect();
+  var intW = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left));
+  var intH = Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
+  var targetArea = Math.max(1, r.width * r.height);
+  var vpRatio = Math.round(((intW * intH) / targetArea) * 100) / 100;
+  var inVp = intW > 0 && intH > 0;
   var occluded = false;
   var occludedBy = '';
-  if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-    var st = window.getComputedStyle ? window.getComputedStyle(hit) : null;
-    var pointerNone = st && st.pointerEvents === 'none';
-    var hidden = st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05);
-    var isOverlayEl = !!(hit.closest && hit.closest('[role="dialog"], [aria-modal="true"], dialog[open], [data-sky-overlay-id], [class*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="modal" i], [class*="popup" i]'));
-    var isFixedOrSticky = !!(st && (st.position === 'fixed' || st.position === 'sticky'));
-    var sameParent = !!(el.parentElement && (el.parentElement === hit.parentElement || el.parentElement.contains(hit)));
-    if (!pointerNone && !hidden && !sameParent && (isOverlayEl || isFixedOrSticky)) {
-      occluded = true;
-      occludedBy = (hit.tagName || '').toLowerCase() + (hit.id ? '#' + hit.id : '') + (isOverlayEl ? '[overlay]' : '[fixed]');
+  if (inVp) {
+    var cx = Math.max(1, Math.min(vw - 1, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));
+    var cy = Math.max(1, Math.min(vh - 1, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));
+    var hit = document.elementFromPoint ? document.elementFromPoint(cx, cy) : null;
+    if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+      var st = window.getComputedStyle ? window.getComputedStyle(hit) : null;
+      var pointerNone = st && st.pointerEvents === 'none';
+      var hidden = st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05);
+      var isOverlayEl = !!(hit.closest && hit.closest('[role="dialog"], [aria-modal="true"], dialog[open], [data-sky-overlay-id], [class*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="modal" i], [class*="popup" i]'));
+      var isFixedOrSticky = !!(st && (st.position === 'fixed' || st.position === 'sticky'));
+      var sameParent = !!(el.parentElement && (el.parentElement === hit.parentElement || el.parentElement.contains(hit)));
+      if (!pointerNone && !hidden && !sameParent && (isOverlayEl || isFixedOrSticky)) {
+        occluded = true;
+        occludedBy = (hit.tagName || '').toLowerCase() + (hit.id ? '#' + hit.id : '') + (isOverlayEl ? '[overlay]' : '[fixed]');
+      }
     }
   }
-  var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
   window.__skyScrollTarget = null;
   return JSON.stringify({
-    visible: inVp && !occluded,
+    targetExists: true,
     inVp: inVp,
+    vpRatio: vpRatio,
+    rectLeft: Math.round(r.left),
+    rectTop: Math.round(r.top),
+    rectRight: Math.round(r.right),
+    rectBottom: Math.round(r.bottom),
     occluded: occluded,
     occludedBy: occludedBy,
     afterY: Math.round(window.scrollY || 0),
@@ -805,32 +999,54 @@ class BrowserAutomationEngine(
   });
 })();
 """
-                val vRes = evalJson(webView, verifyJs)
-                val targetVisible = vRes?.optBoolean("visible", true) ?: true
-                val occluded = vRes?.optBoolean("occluded", false) ?: false
-                val occludedBy = vRes?.optString("occludedBy", "").orEmpty()
-                val beforeY = found.optInt("beforeY", 0)
-                val afterY = vRes?.optInt("afterY", beforeY) ?: beforeY
-                val maxY = vRes?.optInt("maxY", afterY) ?: afterY
-                val foundTxt = found.optString("found", sectionQuery)
-                val occLabel = if (occludedBy.isNotBlank()) "occluded by $occludedBy" else "occluded by overlay"
-                return ActionResult.Success(
-                    summary = "Scrolled to '${foundTxt}' (${if (targetVisible) "visible" else if (occluded) occLabel else "outside viewport"})",
-                    data = mapOf(
-                        "direction" to dir,
-                        "scrolledToTarget" to "true",
-                        "targetVisible" to targetVisible.toString(),
-                        "occluded" to occluded.toString(),
-                        "occludedBy" to occludedBy,
-                        "beforeY" to beforeY.toString(),
-                        "afterY" to afterY.toString(),
-                        "beforePos" to beforeY.toString(),
-                        "afterPos" to afterY.toString(),
-                        "maxPos" to maxY.toString(),
-                        "matchedTag" to found.optString("tag")
-                    )
-                )
+            val vRes = evalJson(webView, verifyJs)
+            val beforeY = found.optInt("beforeY", 0)
+            val afterY = vRes?.optInt("afterY", beforeY) ?: beforeY
+            val maxY = vRes?.optInt("maxY", afterY) ?: afterY
+            val targetExists = vRes?.optBoolean("targetExists", false) ?: false
+            val inVp = vRes?.optBoolean("inVp", false) ?: false
+            val vpRatio = vRes?.optDouble("vpRatio", 0.0) ?: 0.0
+            val occluded = vRes?.optBoolean("occluded", false) ?: false
+            val occludedBy = vRes?.optString("occludedBy", "").orEmpty()
+            val scrollStatus = BrowserActionHelpers.classifyScrollStatus(
+                executionOk = vRes != null,
+                targetRequested = true,
+                targetExists = targetExists,
+                inViewport = inVp,
+                occluded = occluded
+            )
+            val curUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+            navigationTracker.recordScroll(activeTabIndex(), curUrl, beforeY, afterY)
+            val foundTxt = found.optString("found", sectionQuery)
+            val rectDesc = "${vRes?.optInt("rectLeft", 0)},${vRes?.optInt("rectTop", 0)},${vRes?.optInt("rectRight", 0)},${vRes?.optInt("rectBottom", 0)}"
+            val statusDetail = when (scrollStatus) {
+                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE -> "visible (vp=${(vpRatio * 100).toInt()}%)"
+                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OCCLUDED -> "occluded by ${occludedBy.ifBlank { "overlay" }}"
+                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_OUTSIDE_VIEWPORT -> "outside viewport"
+                de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_NOT_FOUND -> "not found in DOM"
+                de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED -> "scroll execution failed"
             }
+            return ActionResult.Success(
+                summary = "Scrolled to '$foundTxt' ($statusDetail)",
+                data = mapOf(
+                    "direction" to dir,
+                    "scrollStatus" to scrollStatus.name,
+                    "scrolledToTarget" to targetExists.toString(),
+                    "targetExists" to targetExists.toString(),
+                    "targetVisible" to (scrollStatus == de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE).toString(),
+                    "viewportIntersection" to inVp.toString(),
+                    "viewportRatio" to vpRatio.toString(),
+                    "targetRect" to rectDesc,
+                    "occluded" to occluded.toString(),
+                    "occludedBy" to occludedBy,
+                    "beforeY" to beforeY.toString(),
+                    "afterY" to afterY.toString(),
+                    "beforePos" to beforeY.toString(),
+                    "afterPos" to afterY.toString(),
+                    "maxPos" to maxY.toString(),
+                    "matchedTag" to found.optString("tag")
+                )
+            )
         }
 
         // Smart container resolution: explicit containerId -> modal dialog scroller -> nested container -> window.
@@ -966,6 +1182,15 @@ class BrowserAutomationEngine(
         val afterDocH = afterRes?.optInt("docH", beforeDocH) ?: beforeDocH
         val afterMax = afterRes?.optInt("maxPos", maxPos) ?: maxPos
         val contentExpanded = (afterDocH > beforeDocH + 40) || (afterMax > maxPos + 40)
+        val curUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        if (!horizontal && label == "window") {
+            navigationTracker.recordScroll(activeTabIndex(), curUrl, before, after)
+        }
+        val scrollStatus = if (afterRes == null) {
+            de.baumann.browser.ai.model.ScrollVerificationStatus.SCROLL_EXECUTION_FAILED
+        } else {
+            de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE
+        }
         val where = if (label == "window") "" else " [$label]"
         val lazySuffix = if (contentExpanded) " [lazy-loaded: docH $beforeDocH->$afterDocH]" else ""
         return ActionResult.Success(
@@ -974,6 +1199,7 @@ class BrowserAutomationEngine(
                 "direction" to dir,
                 "axis" to axis,
                 "container" to label,
+                "scrollStatus" to scrollStatus.name,
                 "beforePos" to before.toString(),
                 "afterPos" to after.toString(),
                 "maxPos" to afterMax.toString(),
@@ -1134,16 +1360,257 @@ class BrowserAutomationEngine(
         }
     }
 
-    private suspend fun extractContent(
+    private suspend fun extractContentRouted(
         query: String?,
+        explicitScope: String?,
+        elementId: Int?,
+        selector: String?,
+        offset: Int,
+        maxChars: Int,
+        cursor: CursorController?
+    ): ActionResult {
+        val routed = de.baumann.browser.ai.research.DocumentExtractionRouter.route(
+            query = query,
+            explicitScope = explicitScope,
+            elementId = elementId,
+            selector = selector
+        )
+        return when (routed.intent) {
+            de.baumann.browser.ai.model.DocumentQueryIntent.EXTRACT_ELEMENT ->
+                extractElement(routed.elementId, routed.selector.ifBlank { null }, maxChars, cursor)
+            de.baumann.browser.ai.model.DocumentQueryIntent.EXTRACT_PAGE_CONTENT ->
+                extractPageContent(offset, maxChars, cursor)
+            de.baumann.browser.ai.model.DocumentQueryIntent.FIND_IN_DOCUMENT ->
+                findInDocument(routed.normalizedQuery, maxMatches = 8, maxChars = maxChars, cursor = cursor)
+            de.baumann.browser.ai.model.DocumentQueryIntent.FIND_HEADING ->
+                findHeading(routed.normalizedQuery, cursor)
+            de.baumann.browser.ai.model.DocumentQueryIntent.EXTRACT_SECTION ->
+                extractSection(routed.normalizedQuery, offset, maxChars, cursor)
+        }
+    }
+
+    private suspend fun findInDocument(
+        query: String,
+        maxMatches: Int = 8,
+        maxChars: Int = 3600,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) {
+            return extractPageContent(offset = 0, maxChars = maxChars, cursor = cursor)
+        }
+        val keywords = de.baumann.browser.ai.research.DocumentExtractionRouter.extractKeywords(cleanQuery)
+        if (keywords.isEmpty()) {
+            return extractPageContent(offset = 0, maxChars = maxChars, cursor = cursor)
+        }
+        cursor?.setStatusLabel("Searching page…")
+        val kwJson = org.json.JSONArray(keywords).toString()
+        val safeMaxMatches = maxMatches.coerceIn(1, 20)
+        val safeMaxChars = maxChars.coerceIn(200, 8000)
+        val script = """
+(function() {
+  var kws = $kwJson;
+  var maxM = $safeMaxMatches;
+  var maxLen = $safeMaxChars;
+  function isNoise(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+  }
+  function selectorFor(el) {
+    if (!el || !el.tagName) return '';
+    var s = el.tagName.toLowerCase();
+    if (el.id) return s + '#' + el.id;
+    if (typeof el.className === 'string' && el.className.trim()) {
+      var cls = el.className.trim().split(/\s+/).slice(0, 2).join('.');
+      if (cls) s += '.' + cls;
+    }
+    return s.slice(0, 80);
+  }
+  var root = document.querySelector('article') || document.querySelector('main') || document.body;
+  if (!root) return JSON.stringify({ ok: false, reason: 'NO_DOCUMENT_ROOT', matchCount: 0, excerpt: '' });
+
+  var nodes = root.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, tr, td, blockquote');
+  var scored = [];
+  var seen = Object.create(null);
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    if (isNoise(el)) continue;
+    var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (text.length < 10 || text.length > 900) continue;
+    var lower = text.toLowerCase();
+    var hits = 0;
+    var score = 0;
+    for (var k = 0; k < kws.length; k++) {
+      var kw = kws[k];
+      if (lower.indexOf(kw) >= 0) {
+        hits++;
+        score += (el.tagName && /^H[1-6]$/i.test(el.tagName)) ? 14 : 10;
+        if (lower.indexOf(' ' + kw + ' ') >= 0 || lower.indexOf(kw) === 0) score += 2;
+      }
+    }
+    if (hits === 0) continue;
+    if (hits >= 2) score += hits * 6;
+    var key = lower.slice(0, 140);
+    if (seen[key]) continue;
+    seen[key] = true;
+    scored.push({ score: score, hits: hits, tag: (el.tagName || '').toLowerCase(), sel: selectorFor(el), text: text });
+  }
+  scored.sort(function(a, b) { return b.score - a.score || b.hits - a.hits || a.text.length - b.text.length; });
+  var picked = scored.slice(0, maxM);
+  var out = [];
+  var total = 0;
+  for (var pi = 0; pi < picked.length; pi++) {
+    var line = '[' + picked[pi].tag + '] ' + picked[pi].text;
+    if (total + line.length > maxLen && out.length > 0) break;
+    out.push(line);
+    total += line.length + 1;
+  }
+  var excerpt = out.join('\n').slice(0, maxLen);
+  return JSON.stringify({
+    ok: picked.length > 0,
+    scope: 'search',
+    foundTarget: picked.length > 0,
+    matchCount: scored.length,
+    returnedCount: out.length,
+    charCount: excerpt.length,
+    totalChars: excerpt.length,
+    topSelector: picked.length > 0 ? picked[0].sel : '',
+    excerpt: excerpt
+  });
+})();
+"""
+        val res = evalJson(webView, script)
+        val ok = res?.optBoolean("ok", false) == true
+        val matchCount = res?.optInt("matchCount", 0) ?: 0
+        val excerpt = res?.optString("excerpt", "").orEmpty()
+        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
+        val topSelector = res?.optString("topSelector", "").orEmpty()
+        if (!ok || excerpt.isBlank()) {
+            return ActionResult.Failed("NO_DOCUMENT_MATCH: No content matched keywords [${keywords.joinToString(", ")}] in document")
+        }
+        val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+        val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
+        researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        return ActionResult.Success(
+            summary = "Found $matchCount matching blocks ($charCount chars) for [${keywords.take(5).joinToString(", ")}]$dupNote: ${excerpt.take(180)}",
+            data = mapOf(
+                "scope" to "search",
+                "foundTarget" to "true",
+                "matchCount" to matchCount.toString(),
+                "charCount" to charCount.toString(),
+                "totalChars" to charCount.toString(),
+                "selector" to topSelector,
+                "keywords" to keywords.joinToString(","),
+                "duplicate" to isDup.toString(),
+                "excerpt" to excerpt
+            )
+        )
+    }
+
+    private suspend fun findHeading(heading: String, cursor: CursorController?): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val clean = heading.trim()
+        if (clean.isBlank()) {
+            return ActionResult.Failed("find_heading requires a non-empty heading query")
+        }
+        if (de.baumann.browser.ai.research.DocumentExtractionRouter.isMultiEntityOrResearchQuery(clean)) {
+            return ActionResult.Failed("MULTI_ENTITY_QUERY: '$clean' looks like a multi-entity/spec research query, not a literal heading. Use find_in_document instead.")
+        }
+        cursor?.setStatusLabel("Locating heading…")
+        val qQuoted = JSONObject.quote(clean.lowercase())
+        val script = """
+(function() {
+  var q = $qQuoted;
+  function isNoise(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="popup" i], script, style, noscript, nav, footer');
+  }
+  function selectorFor(el) {
+    if (!el || !el.tagName) return '';
+    var s = el.tagName.toLowerCase();
+    if (el.id) return s + '#' + el.id;
+    if (typeof el.className === 'string' && el.className.trim()) {
+      var cls = el.className.trim().split(/\s+/).slice(0, 2).join('.');
+      if (cls) s += '.' + cls;
+    }
+    return s.slice(0, 80);
+  }
+  var headings = document.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  var best = null;
+  var bestScore = 0;
+  for (var i = 0; i < headings.length; i++) {
+    var h = headings[i];
+    if (isNoise(h)) continue;
+    var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+    var hl = ht.toLowerCase();
+    if (!hl || hl.indexOf(q) < 0) continue;
+    var score = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
+    if (h.closest && h.closest('article, main')) score += 15;
+    if (score > bestScore) { bestScore = score; best = h; }
+  }
+  if (!best) return JSON.stringify({ ok: false, foundTarget: false, reason: 'HEADING_NOT_FOUND', targetHeading: q });
+  var r = best.getBoundingClientRect();
+  var vw = window.innerWidth || 1;
+  var vh = window.innerHeight || 1;
+  var inVp = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+  var m = /^H([1-6])$/i.exec(best.tagName || '');
+  var level = m ? parseInt(m[1], 10) : 2;
+  return JSON.stringify({
+    ok: true,
+    foundTarget: true,
+    scope: 'heading',
+    level: level,
+    targetHeading: (best.innerText || best.textContent || '').replace(/\s+/g, ' ').trim(),
+    selector: selectorFor(best),
+    top: Math.round(r.top),
+    inViewport: inVp
+  });
+})();
+"""
+        val res = evalJson(webView, script)
+        if (res?.optBoolean("ok", false) != true) {
+            return ActionResult.Failed("HEADING_NOT_FOUND: Heading '$clean' not found in DOM")
+        }
+        val targetHeading = res.optString("targetHeading", clean)
+        val level = res.optInt("level", 2)
+        val selector = res.optString("selector", "")
+        val top = res.optInt("top", 0)
+        val inViewport = res.optBoolean("inViewport", false)
+        return ActionResult.Success(
+            summary = "Located H$level heading '$targetHeading' (top=$top, inViewport=$inViewport)",
+            data = mapOf(
+                "scope" to "heading",
+                "foundTarget" to "true",
+                "targetHeading" to targetHeading,
+                "level" to level.toString(),
+                "selector" to selector,
+                "top" to top.toString(),
+                "inViewport" to inViewport.toString()
+            )
+        )
+    }
+
+    private suspend fun extractSection(
+        heading: String,
         offset: Int = 0,
         maxChars: Int = 3600,
         cursor: CursorController?
     ): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
-        cursor?.setStatusLabel("Extracting content…")
-        val cleanQuery = query?.trim().orEmpty()
+        val cleanQuery = heading.trim()
+        if (cleanQuery.isBlank()) {
+            return extractPageContent(offset = offset, maxChars = maxChars, cursor = cursor)
+        }
+        if (de.baumann.browser.ai.research.DocumentExtractionRouter.isMultiEntityOrResearchQuery(cleanQuery)) {
+            return findInDocument(query = cleanQuery, maxMatches = 8, maxChars = maxChars, cursor = cursor)
+        }
+        cursor?.setStatusLabel("Extracting section…")
         val qQuoted = JSONObject.quote(cleanQuery.lowercase())
         val safeOffset = offset.coerceAtLeast(0)
         val safeMax = maxChars.coerceIn(200, 8000)
@@ -1181,117 +1648,240 @@ class BrowserAutomationEngine(
   }
 
   var root = document.querySelector('article') || document.querySelector('main') || document.body;
-  if (!root) return JSON.stringify({ ok: false, reason: 'NO_DOCUMENT_ROOT', scope: q ? 'section' : 'page', foundTarget: false, charCount: 0, totalChars: 0, startOffset: 0, endOffset: 0, truncated: false, targetHeading: '', selector: '', excerpt: '' });
+  if (!root) return JSON.stringify({ ok: false, reason: 'NO_DOCUMENT_ROOT', scope: 'section', foundTarget: false, charCount: 0, totalChars: 0, startOffset: 0, endOffset: 0, truncated: false, targetHeading: '', selector: '', excerpt: '' });
 
   var chunks = [];
   var seen = Object.create(null);
-
-  if (q) {
-    // Search headings across article/main first, then full document if wrapped outside main.
-    var headings = [];
-    var rootHeadings = root.querySelectorAll('h1, h2, h3, h4, h5, h6');
-    for (var i = 0; i < rootHeadings.length; i++) headings.push(rootHeadings[i]);
-    if (root !== document.body && document.body) {
-      var allHeadings = document.body.querySelectorAll('h1, h2, h3, h4, h5, h6');
-      for (var j = 0; j < allHeadings.length; j++) {
-        if (headings.indexOf(allHeadings[j]) < 0) headings.push(allHeadings[j]);
-      }
+  var headings = [];
+  var rootHeadings = root.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  for (var i = 0; i < rootHeadings.length; i++) headings.push(rootHeadings[i]);
+  if (root !== document.body && document.body) {
+    var allHeadings = document.body.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    for (var j = 0; j < allHeadings.length; j++) {
+      if (headings.indexOf(allHeadings[j]) < 0) headings.push(allHeadings[j]);
     }
+  }
 
-    var target = null;
-    var bestScore = 0;
-    for (var hi = 0; hi < headings.length; hi++) {
-      var h = headings[hi];
-      if (isOverlayNoise(h)) continue;
-      var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
-      var hl = ht.toLowerCase();
-      if (!hl || hl.indexOf(q) < 0) continue;
-      var score = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
-      if (h.closest && h.closest('article, main')) score += 15;
-      if (score > bestScore) { bestScore = score; target = h; }
-    }
+  var target = null;
+  var bestScore = 0;
+  for (var hi = 0; hi < headings.length; hi++) {
+    var h = headings[hi];
+    if (isOverlayNoise(h)) continue;
+    var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+    var hl = ht.toLowerCase();
+    if (!hl || hl.indexOf(q) < 0) continue;
+    var score = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
+    if (h.closest && h.closest('article, main')) score += 15;
+    if (score > bestScore) { bestScore = score; target = h; }
+  }
 
-    if (!target) {
-      return JSON.stringify({
-        ok: false,
-        reason: 'HEADING_NOT_FOUND',
-        scope: 'section',
-        foundTarget: false,
-        targetHeading: q,
-        selector: '',
-        charCount: 0,
-        totalChars: 0,
-        startOffset: 0,
-        endOffset: 0,
-        truncated: false,
-        excerpt: ''
-      });
-    }
-
-    var targetLevel = headingLevel(target) || 2;
-    var targetTitle = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
-    var targetSel = selectorFor(target);
-    dedupPush(chunks, seen, targetTitle);
-
-    // Traverse siblings, climbing up out of wrapper divs/headers if heading is nested.
-    var cursorNode = target;
-    var climbed = 0;
-    var collectedFromSibs = 0;
-    while (cursorNode && climbed < 3) {
-      var sib = cursorNode.nextElementSibling;
-      var sibSteps = 0;
-      var hitBoundary = false;
-      while (sib && sibSteps < 24) {
-        var lvl = headingLevel(sib);
-        if (lvl > 0 && lvl <= targetLevel) { hitBoundary = true; break; }
-        var innerH = sib.querySelector && sib.querySelector('h1, h2, h3, h4, h5, h6');
-        if (innerH && !isOverlayNoise(innerH)) {
-          var ilvl = headingLevel(innerH);
-          if (ilvl > 0 && ilvl <= targetLevel && collectedFromSibs > 0) { hitBoundary = true; break; }
-        }
-        if (!isOverlayNoise(sib)) {
-          var st = sib.innerText || sib.textContent || '';
-          var beforeLen = chunks.length;
-          dedupPush(chunks, seen, st);
-          if (chunks.length > beforeLen) collectedFromSibs++;
-        }
-        sib = sib.nextElementSibling;
-        sibSteps++;
-      }
-      if (hitBoundary || collectedFromSibs >= 2) break;
-      cursorNode = cursorNode.parentElement;
-      if (!cursorNode || cursorNode === document.body || cursorNode === root) break;
-      climbed++;
-    }
-
-    var fullSec = chunks.join('\n');
-    var totalSec = fullSec.length;
-    var startSec = Math.min(reqOffset, totalSec);
-    var outSec = fullSec.slice(startSec, startSec + maxLen);
-    var endSec = startSec + outSec.length;
+  if (!target) {
     return JSON.stringify({
-      ok: outSec.length > 0,
-      reason: outSec.length > 0 ? '' : 'EMPTY_SECTION',
-      scope: 'section',
-      foundTarget: true,
-      targetHeading: targetTitle,
-      selector: targetSel,
-      charCount: outSec.length,
-      totalChars: totalSec,
-      startOffset: startSec,
-      endOffset: endSec,
-      truncated: endSec < totalSec,
-      excerpt: outSec
+      ok: false, reason: 'HEADING_NOT_FOUND', scope: 'section', foundTarget: false,
+      targetHeading: q, selector: '', charCount: 0, totalChars: 0, startOffset: 0, endOffset: 0, truncated: false, excerpt: ''
     });
   }
 
-  // Page-level extraction with deduplication and pagination offset.
+  var targetLevel = headingLevel(target) || 2;
+  var targetTitle = (target.innerText || target.textContent || '').replace(/\s+/g, ' ').trim();
+  var targetSel = selectorFor(target);
+  dedupPush(chunks, seen, targetTitle);
+
+  var cursorNode = target;
+  var climbed = 0;
+  var collectedFromSibs = 0;
+  while (cursorNode && climbed < 3) {
+    var sib = cursorNode.nextElementSibling;
+    var sibSteps = 0;
+    var hitBoundary = false;
+    while (sib && sibSteps < 24) {
+      var lvl = headingLevel(sib);
+      if (lvl > 0 && lvl <= targetLevel) { hitBoundary = true; break; }
+      var innerH = sib.querySelector && sib.querySelector('h1, h2, h3, h4, h5, h6');
+      if (innerH && !isOverlayNoise(innerH)) {
+        var ilvl = headingLevel(innerH);
+        if (ilvl > 0 && ilvl <= targetLevel && collectedFromSibs > 0) { hitBoundary = true; break; }
+      }
+      if (!isOverlayNoise(sib)) {
+        var st = sib.innerText || sib.textContent || '';
+        var beforeLen = chunks.length;
+        dedupPush(chunks, seen, st);
+        if (chunks.length > beforeLen) collectedFromSibs++;
+      }
+      sib = sib.nextElementSibling;
+      sibSteps++;
+    }
+    if (hitBoundary || collectedFromSibs >= 2) break;
+    cursorNode = cursorNode.parentElement;
+    if (!cursorNode || cursorNode === document.body || cursorNode === root) break;
+    climbed++;
+  }
+
+  var fullSec = chunks.join('\n');
+  var totalSec = fullSec.length;
+  var startSec = Math.min(reqOffset, totalSec);
+  var outSec = fullSec.slice(startSec, startSec + maxLen);
+  var endSec = startSec + outSec.length;
+  return JSON.stringify({
+    ok: outSec.length > 0,
+    reason: outSec.length > 0 ? '' : 'EMPTY_SECTION',
+    scope: 'section',
+    foundTarget: true,
+    targetHeading: targetTitle,
+    selector: targetSel,
+    charCount: outSec.length,
+    totalChars: totalSec,
+    startOffset: startSec,
+    endOffset: endSec,
+    truncated: endSec < totalSec,
+    excerpt: outSec
+  });
+})();
+"""
+        val res = evalJson(webView, script)
+        val ok = res?.optBoolean("ok", false) == true
+        val reason = res?.optString("reason", "").orEmpty()
+        val foundTarget = res?.optBoolean("foundTarget", false) == true
+        val targetHeading = res?.optString("targetHeading", cleanQuery).orEmpty()
+        val selector = res?.optString("selector", "").orEmpty()
+        val excerpt = res?.optString("excerpt", "").orEmpty()
+        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
+        val totalChars = res?.optInt("totalChars", charCount) ?: charCount
+        val startOffset = res?.optInt("startOffset", safeOffset) ?: safeOffset
+        val endOffset = res?.optInt("endOffset", startOffset + charCount) ?: (startOffset + charCount)
+        val truncated = res?.optBoolean("truncated", endOffset < totalChars) == true
+
+        if (!ok || !foundTarget) {
+            val failReason = if (reason == "HEADING_NOT_FOUND") {
+                "HEADING_NOT_FOUND: Requested section '$cleanQuery' was not found in DOM (use find_in_document for keyword search)"
+            } else {
+                reason.ifBlank { "No extractable section content found in DOM" }
+            }
+            return ActionResult.Failed(failReason)
+        }
+        val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+        val isDup = researchOrchestrator?.recordExtractionAttempt(url, cleanQuery, excerpt) == true
+        researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+
+        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
+        val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
+        return ActionResult.Success(
+            summary = "Extracted $charCount chars section='$targetHeading' ($startOffset..$endOffset)$truncTag$dupNote: ${excerpt.take(180)}",
+            data = mapOf(
+                "scope" to "section",
+                "foundTarget" to "true",
+                "targetHeading" to targetHeading,
+                "selector" to selector,
+                "charCount" to charCount.toString(),
+                "totalChars" to totalChars.toString(),
+                "startOffset" to startOffset.toString(),
+                "endOffset" to endOffset.toString(),
+                "truncated" to truncated.toString(),
+                "duplicate" to isDup.toString(),
+                "excerpt" to excerpt
+            )
+        )
+    }
+
+    private suspend fun extractElement(
+        elementId: Int?,
+        selector: String?,
+        maxChars: Int = 3600,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        if (elementId == null && selector.isNullOrBlank()) {
+            return ActionResult.Failed("extract_element requires elementId or CSS selector")
+        }
+        cursor?.setStatusLabel("Extracting element…")
+        val safeMax = maxChars.coerceIn(200, 8000)
+        val script = buildTargetScript(elementId, selector, null) + """
+  if (!el) return JSON.stringify({ ok: false, reason: 'ELEMENT_NOT_FOUND', scope: 'element', foundTarget: false, charCount: 0, excerpt: '' });
+  var text = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+  var out = text.slice(0, $safeMax);
+  var sel = (el.tagName || '').toLowerCase() + (el.id ? '#' + el.id : '');
+  return JSON.stringify({
+    ok: out.length > 0,
+    reason: out.length > 0 ? '' : 'EMPTY_ELEMENT',
+    scope: 'element',
+    foundTarget: true,
+    selector: sel,
+    charCount: out.length,
+    totalChars: text.length,
+    truncated: out.length < text.length,
+    excerpt: out
+  });
+})();
+"""
+        val res = evalJson(webView, script)
+        if (res?.optBoolean("ok", false) != true) {
+            return ActionResult.Failed(res?.optString("reason").takeUnless { it.isNullOrBlank() } ?: "ELEMENT_NOT_FOUND")
+        }
+        val excerpt = res.optString("excerpt", "")
+        val charCount = res.optInt("charCount", excerpt.length)
+        val totalChars = res.optInt("totalChars", charCount)
+        val sel = res.optString("selector", selector.orEmpty())
+        val truncated = res.optBoolean("truncated", charCount < totalChars)
+        val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+        researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
+        return ActionResult.Success(
+            summary = "Extracted $charCount chars from element '$sel': ${excerpt.take(180)}",
+            data = mapOf(
+                "scope" to "element",
+                "foundTarget" to "true",
+                "selector" to sel,
+                "charCount" to charCount.toString(),
+                "totalChars" to totalChars.toString(),
+                "truncated" to truncated.toString(),
+                "excerpt" to excerpt
+            )
+        )
+    }
+
+    private suspend fun extractPageContent(
+        offset: Int = 0,
+        maxChars: Int = 3600,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        cursor?.setStatusLabel("Extracting article…")
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeMax = maxChars.coerceIn(200, 8000)
+        val script = """
+(function() {
+  var reqOffset = $safeOffset;
+  var maxLen = $safeMax;
+  function isOverlayNoise(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+  }
+  function selectorFor(el) {
+    if (!el || !el.tagName) return '';
+    var s = el.tagName.toLowerCase();
+    if (el.id) return s + '#' + el.id;
+    return s.slice(0, 80);
+  }
+  function dedupPush(list, seen, raw) {
+    var t = (raw || '').replace(/\s+/g, ' ').trim();
+    if (t.length < 12) return;
+    var key = t.toLowerCase();
+    if (seen[key]) return;
+    seen[key] = true;
+    list.push(t);
+  }
+  var root = document.querySelector('article') || document.querySelector('main') || document.body;
+  if (!root) return JSON.stringify({ ok: false, reason: 'NO_DOCUMENT_ROOT', scope: 'page', foundTarget: false, charCount: 0, totalChars: 0, startOffset: 0, endOffset: 0, truncated: false, selector: '', excerpt: '' });
+  var chunks = [];
+  var seen = Object.create(null);
   var blocks = root.querySelectorAll('h1, h2, h3, h4, p, li, tr');
   for (var bi = 0; bi < blocks.length; bi++) {
     var b = blocks[bi];
     if (isOverlayNoise(b)) continue;
-    var bt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
-    if (bt.length >= 12) dedupPush(chunks, seen, bt);
+    dedupPush(chunks, seen, b.innerText || b.textContent || '');
   }
   var fullPage = chunks.join('\n');
   var totalPage = fullPage.length;
@@ -1303,7 +1893,6 @@ class BrowserAutomationEngine(
     reason: outPage.length > 0 ? '' : 'EMPTY_PAGE',
     scope: 'page',
     foundTarget: outPage.length > 0,
-    targetHeading: '',
     selector: selectorFor(root),
     charCount: outPage.length,
     totalChars: totalPage,
@@ -1316,42 +1905,118 @@ class BrowserAutomationEngine(
 """
         val res = evalJson(webView, script)
         val ok = res?.optBoolean("ok", false) == true
-        val reason = res?.optString("reason", "").orEmpty()
-        val scope = res?.optString("scope", if (cleanQuery.isNotBlank()) "section" else "page").orEmpty()
-        val foundTarget = res?.optBoolean("foundTarget", false) == true
-        val targetHeading = res?.optString("targetHeading", cleanQuery).orEmpty()
-        val selector = res?.optString("selector", "").orEmpty()
         val excerpt = res?.optString("excerpt", "").orEmpty()
         val charCount = res?.optInt("charCount", excerpt.length) ?: 0
         val totalChars = res?.optInt("totalChars", charCount) ?: charCount
         val startOffset = res?.optInt("startOffset", safeOffset) ?: safeOffset
         val endOffset = res?.optInt("endOffset", startOffset + charCount) ?: (startOffset + charCount)
         val truncated = res?.optBoolean("truncated", endOffset < totalChars) == true
-
-        if (!ok || (cleanQuery.isNotBlank() && !foundTarget)) {
-            val failReason = if (reason == "HEADING_NOT_FOUND") {
-                "HEADING_NOT_FOUND: Requested section '$cleanQuery' was not found in DOM (no fallback excerpt returned)"
-            } else {
-                reason.ifBlank { "No extractable article content found in DOM" }
-            }
-            return ActionResult.Failed(failReason)
+        val selector = res?.optString("selector", "").orEmpty()
+        if (!ok || excerpt.isBlank()) {
+            return ActionResult.Failed(res?.optString("reason").takeUnless { it.isNullOrBlank() } ?: "No extractable article content found in DOM")
         }
-
+        val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+        val isDup = researchOrchestrator?.recordExtractionAttempt(url, "page:$safeOffset", excerpt) == true
+        researchOrchestrator?.recordContentInspected(url, title, activeTabIndex())
         val truncTag = if (truncated) " [truncated, total=$totalChars]" else ""
-        val scopeTag = if (scope == "section" && targetHeading.isNotBlank()) " section='$targetHeading'" else " scope=page"
+        val dupNote = if (isDup) " [DUPLICATE_CONTENT — leave this host!]" else ""
         return ActionResult.Success(
-            summary = "Extracted $charCount chars$scopeTag ($startOffset..$endOffset)$truncTag: ${excerpt.take(180)}",
+            summary = "Extracted $charCount chars scope=page ($startOffset..$endOffset)$truncTag$dupNote: ${excerpt.take(180)}",
             data = mapOf(
-                "scope" to scope,
-                "foundTarget" to foundTarget.toString(),
-                "targetHeading" to targetHeading,
+                "scope" to "page",
+                "foundTarget" to "true",
                 "selector" to selector,
                 "charCount" to charCount.toString(),
                 "totalChars" to totalChars.toString(),
                 "startOffset" to startOffset.toString(),
                 "endOffset" to endOffset.toString(),
                 "truncated" to truncated.toString(),
+                "duplicate" to isDup.toString(),
                 "excerpt" to excerpt
+            )
+        )
+    }
+
+    private suspend fun restoreScroll(explicitScrollY: Int?, cursor: CursorController?): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val tabIdx = activeTabIndex()
+        val curUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+        val targetY = explicitScrollY ?: navigationTracker.popScrollBookmark(tabIdx, curUrl) ?: 0
+        cursor?.setStatusLabel("Restoring scroll…")
+        val script = """
+(function() {
+  var before = Math.round(window.scrollY || 0);
+  var dest = Math.max(0, $targetY);
+  window.scrollTo(window.scrollX || 0, dest);
+  var after = Math.round(window.scrollY || 0);
+  return JSON.stringify({ ok: true, before: before, after: after, target: dest });
+})();
+"""
+        val res = evalJson(webView, script)
+            ?: return ActionResult.Failed("Scroll restoration failed")
+        val before = res.optInt("before", 0)
+        val after = res.optInt("after", 0)
+        navigationTracker.recordScroll(tabIdx, curUrl, before, after)
+        return ActionResult.Success(
+            summary = "Restored scroll position on tab #$tabIdx (y: $before -> $after, target=$targetY)",
+            data = mapOf(
+                "beforeY" to before.toString(),
+                "afterY" to after.toString(),
+                "targetY" to targetY.toString(),
+                "scrollStatus" to de.baumann.browser.ai.model.ScrollVerificationStatus.TARGET_VISIBLE.name
+            )
+        )
+    }
+
+    private fun recordProductSpec(args: Map<String, String>): ActionResult {
+        val orchestrator = researchOrchestrator
+            ?: return ActionResult.Failed("Research orchestrator not attached")
+        val product = args["product"].orEmpty()
+        val field = args["field"].orEmpty()
+        val value = args["value"].orEmpty()
+        val sourceUrl = args["sourceUrl"].orEmpty()
+        val evidence = args["evidence"].orEmpty()
+        val verified = args["verified"]?.toBooleanStrictOrNull() ?: false
+        if (product.isBlank() || field.isBlank()) {
+            return ActionResult.Failed("record_product_spec requires product and field")
+        }
+        val recorded = orchestrator.recordProductSpec(
+            productName = product,
+            fieldName = field,
+            value = value,
+            sourceUrl = sourceUrl,
+            evidenceText = evidence,
+            requestedVerified = verified
+        )
+        val missingCount = orchestrator.ledger.missingInfo.size
+        return ActionResult.Success(
+            summary = "Recorded $product.$field='${recorded.value.ifBlank { "MISSING" }}' [${recorded.verificationStatus}]",
+            data = mapOf(
+                "product" to product,
+                "field" to field,
+                "value" to recorded.value,
+                "verificationStatus" to recorded.verificationStatus.name,
+                "missingFieldsCount" to missingCount.toString()
+            )
+        )
+    }
+
+    private fun getResearchStatus(): ActionResult {
+        val orchestrator = researchOrchestrator
+            ?: return ActionResult.Failed("Research orchestrator not attached")
+        val report = orchestrator.generateComparisonReport()
+        val missingQueries = orchestrator.buildMissingFieldQueries()
+        val ledger = orchestrator.ledger
+        return ActionResult.Success(
+            summary = "Phase=${ledger.researchPhase.name} | sources=${ledger.distinctHosts.size} inspected=${ledger.inspectedHosts.size} | products=${ledger.productRecords.size} | missingQueries=${missingQueries.size}",
+            data = mapOf(
+                "phase" to ledger.researchPhase.name,
+                "distinctSources" to ledger.distinctHosts.size.toString(),
+                "inspectedSources" to ledger.inspectedHosts.size.toString(),
+                "missingQueries" to missingQueries.take(10).joinToString(" | "),
+                "report" to report.take(3600)
             )
         )
     }
@@ -1373,6 +2038,14 @@ class BrowserAutomationEngine(
     private suspend fun historyAction(forward: Boolean, cursor: CursorController?): ActionResult {
         val webView = tabBridge.activeWebView()
             ?: return ActionResult.Failed("No active browser tab")
+        val tabIdx = activeTabIndex()
+        if (!forward) {
+            val webCanGoBack = withContext(Dispatchers.Main.immediate) { webView.canGoBack() }
+            val decision = navigationTracker.canPerformGoBack(tabIdx, webCanGoBack)
+            if (!decision.allowed) {
+                return ActionResult.Failed(decision.reason)
+            }
+        }
         cursor?.moveToNormalized(if (forward) 0.72f else 0.28f, 0.88f, label = if (forward) "Forward" else "Back")
         val acted = withContext(Dispatchers.Main.immediate) {
             if (forward && webView.canGoForward()) {
@@ -1384,9 +2057,12 @@ class BrowserAutomationEngine(
         return if (acted) {
             waitForPageSettle(webView, 2500L)
             val url = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+            val title = withContext(Dispatchers.Main.immediate) { webView.title.orEmpty() }
+            navigationTracker.recordHistoryMove(tabIdx, forward, url)
+            researchOrchestrator?.recordSourceVisited(url, title, tabIdx)
             ActionResult.Success(
                 summary = if (forward) "Went forward to $url" else "Went back to $url",
-                data = mapOf("url" to url)
+                data = mapOf("url" to url, "tabIndex" to tabIdx.toString())
             )
         } else {
             ActionResult.Failed(if (forward) "Cannot go forward" else "Cannot go back")
@@ -1418,23 +2094,39 @@ class BrowserAutomationEngine(
                 waitForPageSettle(activeView, maxWaitMs = 5200L)
                 val afterUrl = withContext(Dispatchers.Main.immediate) { activeView.url.orEmpty() }
                 val afterTitle = withContext(Dispatchers.Main.immediate) { activeView.title.orEmpty() }
-                val isErr = de.baumann.browser.ai.verification.ResultVerifier.isErrorPage(afterTitle, afterUrl)
+                val bodySnippet = readBodySnippet(activeView)
+                val isErr = de.baumann.browser.ai.verification.ResultVerifier.isErrorPage(afterTitle, afterUrl, bodySnippet)
                 if (isErr) {
+                    val errReason = afterTitle.ifBlank { "ERROR_PAGE" }
+                    researchOrchestrator?.recordDeadUrl(normalized, errReason)
+                    if (afterUrl.isNotBlank() && afterUrl != normalized) {
+                        researchOrchestrator?.recordDeadUrl(afterUrl, errReason)
+                    }
                     val tabsNow = withContext(Dispatchers.Main.immediate) { tabBridge.listTabs() }
                     val failedIdx = tabsNow.firstOrNull { it.isActive }?.index
                     if (prevCount >= 1 && failedIdx != null && tabsNow.size > 1) {
                         withContext(Dispatchers.Main.immediate) { tabBridge.closeTab(failedIdx) }
+                        navigationTracker.removeTab(failedIdx)
+                        researchOrchestrator?.recordTabRemoved(failedIdx)
                     }
-                    return ActionResult.Failed("New tab landed on error page '${afterTitle.ifBlank { afterUrl }}' ($afterUrl); closed failed tab to preserve previous tab.")
+                    return ActionResult.Failed("New tab landed on ERROR_PAGE '$errReason' ($afterUrl); closed failed tab and blocklisted URL from retry.")
                 }
+                val newIdx = activeTabIndex()
+                val progressTag = classifyResearchProgress(afterUrl)
+                val loadStatus = if (bodySnippet.length < 40) "EMPTY_OR_BLOCKED" else "LOADED_OK"
+                navigationTracker.recordNavigation(newIdx, afterUrl)
+                researchOrchestrator?.recordSourceVisited(afterUrl, afterTitle, newIdx)
                 return ActionResult.Success(
-                    summary = "Opened new tab at $afterUrl (${afterTitle.ifBlank { "Untitled" }})",
+                    summary = "Opened new tab #$newIdx at $afterUrl (${afterTitle.ifBlank { "Untitled" }}) [$loadStatus, $progressTag]",
                     data = mapOf(
                         "tabCount" to tabBridge.listTabs().size.toString(),
+                        "tabIndex" to newIdx.toString(),
                         "url" to afterUrl,
                         "title" to afterTitle,
                         "targetUrl" to normalized,
-                        "errorPage" to "false"
+                        "errorPage" to "false",
+                        "loadStatus" to loadStatus,
+                        "researchProgress" to progressTag
                     )
                 )
             }
@@ -1450,9 +2142,15 @@ class BrowserAutomationEngine(
         val ok = withContext(Dispatchers.Main.immediate) { tabBridge.switchToTab(index) }
         return if (ok) {
             val active = tabBridge.listTabs().firstOrNull { it.isActive }
+            val url = active?.url.orEmpty()
+            val title = active?.title.orEmpty()
+            if (url.isNotBlank()) {
+                navigationTracker.recordNavigation(index, url)
+                researchOrchestrator?.recordSourceVisited(url, title, index)
+            }
             ActionResult.Success(
-                summary = "Switched to tab #$index (${active?.title ?: ""})",
-                data = mapOf("activeIndex" to index.toString(), "url" to (active?.url ?: ""))
+                summary = "Switched to tab #$index ($title)",
+                data = mapOf("activeIndex" to index.toString(), "url" to url)
             )
         } else {
             ActionResult.Failed("Tab index $index out of range")
@@ -1460,8 +2158,11 @@ class BrowserAutomationEngine(
     }
 
     private suspend fun closeTab(index: Int?): ActionResult {
+        val closingIdx = index ?: activeTabIndex()
         val ok = withContext(Dispatchers.Main.immediate) { tabBridge.closeTab(index) }
         return if (ok) {
+            navigationTracker.removeTab(closingIdx)
+            researchOrchestrator?.recordTabRemoved(closingIdx)
             ActionResult.Success(
                 summary = if (index != null) "Closed tab #$index" else "Closed current tab",
                 data = mapOf("tabCount" to tabBridge.listTabs().size.toString())
@@ -1504,9 +2205,89 @@ class BrowserAutomationEngine(
     }
 
     private suspend fun waitForIdle(ms: Long): ActionResult {
-        val bounded = ms.coerceIn(0L, 10_000L)
-        delay(bounded)
-        return ActionResult.Success("Waited ${bounded}ms", mapOf("ms" to bounded.toString()))
+        val bounded = ms.coerceIn(0L, 5_000L)
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Success(
+                summary = "Wait skipped: no active browser tab",
+                data = mapOf(
+                    "ms" to "0",
+                    "terminationReason" to de.baumann.browser.ai.model.WaitTerminationReason.NO_WEBVIEW.name,
+                    "productive" to "false",
+                    "polls" to "0"
+                )
+            )
+
+        val probeJs = """
+(function() {
+  var body = document.body;
+  var textLen = body && body.innerText ? body.innerText.length : 0;
+  var elCount = document.getElementsByTagName('*').length;
+  var resCount = (window.performance && performance.getEntriesByType) ? performance.getEntriesByType('resource').length : 0;
+  return JSON.stringify({
+    readyState: document.readyState || 'loading',
+    url: location.href || '',
+    textLength: textLen,
+    elementCount: elCount,
+    resourceCount: resCount
+  });
+})();
+"""
+        suspend fun sample(): BrowserActionHelpers.IdleWaitSample {
+            val progress = withContext(Dispatchers.Main.immediate) { webView.progress }
+            val fallbackUrl = withContext(Dispatchers.Main.immediate) { webView.url.orEmpty() }
+            val obj = evalJson(webView, probeJs)
+            return BrowserActionHelpers.IdleWaitSample(
+                progress = progress,
+                readyState = obj?.optString("readyState", "loading") ?: "loading",
+                url = obj?.optString("url", fallbackUrl).orEmpty().ifBlank { fallbackUrl },
+                textLength = obj?.optInt("textLength", 0) ?: 0,
+                elementCount = obj?.optInt("elementCount", 0) ?: 0,
+                resourceCount = obj?.optInt("resourceCount", 0) ?: 0
+            )
+        }
+
+        val startMs = System.currentTimeMillis()
+        val initial = sample()
+        var previous = initial
+        var stablePolls = 0
+        var polls = 1
+        var termination = de.baumann.browser.ai.model.WaitTerminationReason.TIMEOUT
+        var productive = false
+
+        while (true) {
+            delay(200L)
+            val current = sample()
+            polls++
+            val unchanged = current.textLength == previous.textLength &&
+                current.elementCount == previous.elementCount &&
+                current.resourceCount == previous.resourceCount
+            stablePolls = if (unchanged) stablePolls + 1 else 0
+            val elapsed = System.currentTimeMillis() - startMs
+            val eval = BrowserActionHelpers.evaluateIdleWait(
+                initial = initial,
+                previous = previous,
+                current = current,
+                elapsedMs = elapsed,
+                maxTimeoutMs = bounded,
+                stablePolls = stablePolls
+            )
+            previous = current
+            if (eval.shouldStop) {
+                termination = eval.reason ?: de.baumann.browser.ai.model.WaitTerminationReason.TIMEOUT
+                productive = eval.productive
+                break
+            }
+        }
+        val elapsedMs = System.currentTimeMillis() - startMs
+        return ActionResult.Success(
+            summary = "Wait finished in ${elapsedMs}ms [reason=${termination.name}, productive=$productive, polls=$polls]",
+            data = mapOf(
+                "ms" to elapsedMs.toString(),
+                "terminationReason" to termination.name,
+                "productive" to productive.toString(),
+                "polls" to polls.toString()
+            )
+        )
     }
 
     private suspend fun evalJson(webView: WebView, script: String): JSONObject? {

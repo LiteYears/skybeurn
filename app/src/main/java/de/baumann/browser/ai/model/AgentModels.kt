@@ -90,7 +90,8 @@ data class AgentConfig(
     val enableOcrGrounding: Boolean = true,
     val showLiveCursor: Boolean = true,
     val autoPeekBrowser: Boolean = true,
-    val typingSpeed: TypingSpeed = TypingSpeed.NATURAL
+    val typingSpeed: TypingSpeed = TypingSpeed.NATURAL,
+    val budgetConfig: ExecutionBudgetConfig = ExecutionBudgetConfig()
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (apiKey.isNotBlank() || preset == ProviderPreset.CUSTOM)
@@ -560,6 +561,7 @@ data class PlannedTurn(
     val needsUserInput: Boolean = false,
     val questionToUser: String = "",
     val needsToolNudge: Boolean = false,
+    val wasTruncated: Boolean = false,
     val planUpdate: String? = null
 )
 
