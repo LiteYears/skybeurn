@@ -15,6 +15,7 @@ import de.baumann.browser.ai.model.OverlayInfo
 import de.baumann.browser.ai.model.OverlayKind
 import de.baumann.browser.ai.model.RecoveryState
 import de.baumann.browser.ai.model.ScrollContainer
+import de.baumann.browser.ai.model.VerificationResult
 import de.baumann.browser.ai.runtime.RecoveryEngine
 import de.baumann.browser.ai.verification.ResultVerifier
 import org.junit.Assert.assertEquals
