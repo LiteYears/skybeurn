@@ -128,11 +128,91 @@ class DomObserver {
                 if (h.isNotEmpty()) headings.add(h)
             }
 
+            val headingNodesArr = obj.optJSONArray("headingNodes") ?: JSONArray()
+            val headingNodes = ArrayList<de.baumann.browser.ai.model.HeadingNode>(headingNodesArr.length())
+            for (i in 0 until headingNodesArr.length()) {
+                val hn = headingNodesArr.optJSONObject(i) ?: continue
+                val text = hn.optString("text", "").trim()
+                if (text.isEmpty()) continue
+                headingNodes.add(
+                    de.baumann.browser.ai.model.HeadingNode(
+                        level = hn.optInt("level", 2).coerceIn(1, 6),
+                        text = text,
+                        selector = hn.optString("selector", ""),
+                        top = hn.optDouble("top", 0.0).toFloat(),
+                        inViewport = hn.optBoolean("inViewport", false)
+                    )
+                )
+            }
+
             val overlaysArr = obj.optJSONArray("overlays") ?: JSONArray()
             val overlays = ArrayList<String>(overlaysArr.length())
             for (i in 0 until overlaysArr.length()) {
                 val ov = overlaysArr.optString(i, "").trim()
                 if (ov.isNotEmpty()) overlays.add(ov)
+            }
+
+            val overlayInfosArr = obj.optJSONArray("overlayInfos") ?: JSONArray()
+            val overlayInfos = ArrayList<de.baumann.browser.ai.model.OverlayInfo>(overlayInfosArr.length())
+            for (i in 0 until overlayInfosArr.length()) {
+                val item = overlayInfosArr.optJSONObject(i) ?: continue
+                val controlsArr = item.optJSONArray("dismissControls") ?: JSONArray()
+                val controls = ArrayList<de.baumann.browser.ai.model.OverlayControl>(controlsArr.length())
+                for (ci in 0 until controlsArr.length()) {
+                    val c = controlsArr.optJSONObject(ci) ?: continue
+                    controls.add(
+                        de.baumann.browser.ai.model.OverlayControl(
+                            label = c.optString("label", ""),
+                            tag = c.optString("tag", "button"),
+                            role = c.optString("role", ""),
+                            selector = c.optString("selector", ""),
+                            elementId = c.optInt("elementId", -1),
+                            matchKind = c.optString("matchKind", "semantic"),
+                            confidence = c.optDouble("confidence", 0.5).toFloat(),
+                            isUnlabeledSvg = c.optBoolean("isUnlabeledSvg", false),
+                            normX = c.optDouble("normX", 0.0).toFloat(),
+                            normY = c.optDouble("normY", 0.0).toFloat(),
+                            inCorner = c.optBoolean("inCorner", false)
+                        )
+                    )
+                }
+                val kindName = item.optString("kind", "UNKNOWN")
+                val roleStr = item.optString("role", "")
+                val selectorHint = item.optString("containerSelector", "")
+                val textPreview = item.optString("textPreview", "")
+                val isBackdrop = item.optBoolean("isBackdrop", false)
+                val pos = item.optString("position", "")
+                val cov = item.optDouble("viewportCoverage", 0.0).toFloat()
+                val parsedKind = runCatching { de.baumann.browser.ai.model.OverlayKind.valueOf(kindName) }
+                    .getOrElse {
+                        OverlayController.classifyOverlayKind(
+                            role = roleStr,
+                            ariaModal = item.optBoolean("ariaModal", false),
+                            selectorHint = selectorHint,
+                            text = textPreview,
+                            isBackdrop = isBackdrop,
+                            position = pos,
+                            viewportCoverage = cov
+                        )
+                    }
+                overlayInfos.add(
+                    de.baumann.browser.ai.model.OverlayInfo(
+                        id = item.optInt("id", i + 1),
+                        kind = parsedKind,
+                        containerSelector = selectorHint,
+                        textPreview = textPreview,
+                        zIndex = item.optInt("zIndex", 0),
+                        position = pos,
+                        viewportCoverage = cov,
+                        blocksCenter = item.optBoolean("blocksCenter", false),
+                        isBackdrop = isBackdrop,
+                        dismissControls = controls,
+                        left = item.optDouble("left", 0.0).toFloat(),
+                        top = item.optDouble("top", 0.0).toFloat(),
+                        right = item.optDouble("right", 0.0).toFloat(),
+                        bottom = item.optDouble("bottom", 0.0).toFloat()
+                    )
+                )
             }
 
             val validationArr = obj.optJSONArray("validationErrors") ?: JSONArray()
@@ -172,7 +252,13 @@ class DomObserver {
                 elements = elements,
                 offscreenLinks = offscreen,
                 scrollContainers = scrollers,
-                validationErrors = validationErrors
+                validationErrors = validationErrors,
+                docWidth = obj.optInt("docWidth", vw.toInt()),
+                docHeight = obj.optInt("docHeight", vh.toInt()),
+                maxScrollX = obj.optInt("maxScrollX", 0),
+                readyState = obj.optString("readyState", ""),
+                overlayInfos = overlayInfos,
+                headingNodes = headingNodes
             )
         }.getOrDefault(DomSnapshot())
     }
@@ -198,7 +284,12 @@ class DomObserver {
       document.body ? document.body.scrollHeight : 0,
       document.documentElement ? document.documentElement.scrollHeight : 0
     );
+    var docW = Math.max(
+      document.body ? document.body.scrollWidth : 0,
+      document.documentElement ? document.documentElement.scrollWidth : 0
+    );
     var maxSy = Math.max(0, docH - vh);
+    var maxSx = Math.max(0, docW - vw);
 
     // Clear previous tracking attributes across document, shadow roots, and same-origin iframes.
     function collectRoots(root, out, depth) {
@@ -237,12 +328,15 @@ class DomObserver {
         for (var oi0 = 0; oi0 < oldIds.length; oi0++) oldIds[oi0].removeAttribute('data-sky-id');
         var oldScr = r.querySelectorAll('[data-sky-scroll-id]');
         for (var os0 = 0; os0 < oldScr.length; os0++) oldScr[os0].removeAttribute('data-sky-scroll-id');
+        var oldOv = r.querySelectorAll('[data-sky-overlay-id]');
+        for (var ov0 = 0; ov0 < oldOv.length; ov0++) oldOv[ov0].removeAttribute('data-sky-overlay-id');
       } catch (_) {}
     }
 
     // Store discovered element references on window for fast deep-root targeting without re-walking.
     window.__skyElements = {};
     window.__skyScrollers = {};
+    window.__skyOverlays = {};
 
     function isRendered(el) {
       var rect = el.getBoundingClientRect();
@@ -383,26 +477,31 @@ class DomObserver {
       return flags.join(',');
     }
 
-    // Semantic layout headings
+    // Semantic layout headings hierarchy (h1-h6)
     var headings = [];
-    var hNodes = document.querySelectorAll('h1, h2, h3');
-    for (var hi = 0; hi < hNodes.length && headings.length < 12; hi++) {
+    var headingNodes = [];
+    var hNodes = document.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    for (var hi = 0; hi < hNodes.length && headingNodes.length < 24; hi++) {
       if (!isRendered(hNodes[hi])) continue;
-      var ht = (hNodes[hi].innerText || '').replace(/\s+/g, ' ').trim().slice(0, 70);
-      if (ht) headings.push(hNodes[hi].tagName + ': ' + ht);
+      var ht = (hNodes[hi].innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (!ht) continue;
+      var hRect = hNodes[hi].getBoundingClientRect();
+      var lvl = parseInt(hNodes[hi].tagName.slice(1), 10) || 2;
+      var inVp = hRect.bottom >= 0 && hRect.top <= vh;
+      headingNodes.push({
+        level: lvl,
+        text: ht,
+        selector: buildSelector(hNodes[hi]),
+        top: Math.round(hRect.top + sy),
+        inViewport: inVp
+      });
+      if (lvl <= 3 && headings.length < 12) {
+        headings.push(hNodes[hi].tagName + ': ' + ht);
+      }
     }
 
-    // Detect active modals / cookie banners / fixed overlays
     var overlays = [];
-    var overlayNodes = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i]');
-    for (var oi = 0; oi < overlayNodes.length && overlays.length < 6; oi++) {
-      var ov = overlayNodes[oi];
-      if (!isRendered(ov)) continue;
-      var ovRect = ov.getBoundingClientRect();
-      if (ovRect.width < 120 || ovRect.height < 40) continue;
-      var ovText = (ov.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 90);
-      if (ovText) overlays.push(ovText);
-    }
+    var overlayInfos = [];
 
     // Detect active form validation errors
     var validationErrors = [];
@@ -556,6 +655,192 @@ class DomObserver {
       }
     }
 
+    // Intelligent overlay/modal/cookie/newsletter/backdrop/fixed-element detection
+    var semanticDismissRe = /\b(close|dismiss|no\s+thanks|maybe\s+later|not\s+now|skip|reject(\s+all)?|decline|continue(\s+without|\s+reading|\s+to\s+site)?|got\s+it|accept(\s+all)?|agree|cancel)\b|^[×✕✖x]$/i;
+    var attrDismissRe = /(close|dismiss|cancel|skip|reject|opt.?out|modal.?x|btn.?x)/i;
+    var overlaySel = '[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i], [class*="modal" i], [id*="modal" i], [class*="newsletter" i], [id*="newsletter" i], [class*="popup" i], [id*="popup" i], [class*="overlay" i], [class*="backdrop" i], [class*="paywall" i], [class*="tp-modal" i], [class*="sp_message" i], [id*="onetrust" i], [class*="didomi" i]';
+
+    var centerHit = document.elementFromPoint ? document.elementFromPoint(vw * 0.5, vh * 0.5) : null;
+    var ovCandidates = [];
+    var seenOv = [];
+    function pushCandidate(el) {
+      if (!el || el === document.body || el === document.documentElement) return;
+      if (seenOv.indexOf(el) >= 0) return;
+      seenOv.push(el);
+      ovCandidates.push(el);
+    }
+    var matchedOv = document.querySelectorAll(overlaySel);
+    for (var mi = 0; mi < matchedOv.length && mi < 40; mi++) pushCandidate(matchedOv[mi]);
+    // Also detect fixed/sticky high z-index overlays and transparent backdrops
+    var allFixed = document.querySelectorAll('div, section, aside, dialog, [style*="position"], [style*="z-index"]');
+    for (var fi = 0; fi < allFixed.length && ovCandidates.length < 55; fi++) {
+      var fel = allFixed[fi];
+      if (!isRendered(fel)) continue;
+      var fst = window.getComputedStyle(fel);
+      if (!fst) continue;
+      if (fst.position === 'fixed' || fst.position === 'sticky') {
+        var fz = parseInt(fst.zIndex, 10) || 0;
+        var fr = fel.getBoundingClientRect();
+        var fcov = (Math.max(0, Math.min(vw, fr.right) - Math.max(0, fr.left)) * Math.max(0, Math.min(vh, fr.bottom) - Math.max(0, fr.top))) / Math.max(1, vw * vh);
+        if ((fz >= 10 && fcov >= 0.14) || fcov >= 0.45) {
+          pushCandidate(fel);
+        }
+      }
+    }
+
+    function parseZIndex(el) {
+      var st = window.getComputedStyle(el);
+      var z = st ? parseInt(st.zIndex, 10) : NaN;
+      return isNaN(z) ? 0 : z;
+    }
+
+    function isLikelySvgClose(el, ovRect) {
+      var svg = el.tagName.toLowerCase() === 'svg' ? el : (el.querySelector && el.querySelector('svg'));
+      if (!svg) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12 || r.width > 96 || r.height > 96) return false;
+      var ratio = r.width / Math.max(1, r.height);
+      if (ratio < 0.45 || ratio > 2.2) return false;
+      var hasShape = svg.querySelector('path, line, polyline, polygon, circle, use');
+      if (!hasShape) return false;
+      var nearRight = r.right >= ovRect.right - Math.max(90, ovRect.width * 0.25);
+      var nearTop = r.top <= ovRect.top + Math.max(90, ovRect.height * 0.25);
+      return nearRight && nearTop;
+    }
+
+    function inspectDismissControls(ov, ovRect, doc) {
+      var found = [];
+      var ctrlNodes = ov.querySelectorAll('button, a, [role="button"], [tabindex], svg, [class*="close" i], [data-dismiss], [data-testid*="close" i]');
+      var limit = Math.min(ctrlNodes.length, 60);
+      var seenCtrl = [];
+      for (var ci = 0; ci < limit && found.length < 8; ci++) {
+        var c = ctrlNodes[ci];
+        if (!isRendered(c)) continue;
+        // Skip raw svg if its parent button/link is already inspectable
+        if (c.tagName.toLowerCase() === 'svg' && c.closest && c.closest('button, a, [role="button"]')) continue;
+        if (seenCtrl.indexOf(c) >= 0) continue;
+        seenCtrl.push(c);
+
+        var cRect = c.getBoundingClientRect();
+        if (cRect.width < 10 || cRect.height < 10) continue;
+        var rawLabel = describeLabel(c, doc);
+        var rawText = (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+        var combined = (rawLabel + ' ' + rawText).trim();
+        var clsIdTest = ((typeof c.className === 'string' ? c.className : '') + ' ' + (c.id || '') + ' ' + (c.getAttribute('data-testid') || '') + ' ' + (c.getAttribute('data-dismiss') || '')).toLowerCase();
+        var nearRight = cRect.right >= ovRect.right - Math.max(100, ovRect.width * 0.25);
+        var nearTop = cRect.top <= ovRect.top + Math.max(100, ovRect.height * 0.25);
+        var inCorner = nearRight && nearTop;
+
+        var matchKind = '';
+        var conf = 0;
+        var isUnlabeledSvg = false;
+        if (combined && semanticDismissRe.test(combined)) {
+          matchKind = 'semantic';
+          conf = /(close|dismiss|reject|no thanks|maybe later|not now|skip|decline)/i.test(combined) ? 0.95 : 0.85;
+        } else if (attrDismissRe.test(clsIdTest)) {
+          matchKind = 'attribute';
+          conf = inCorner ? 0.86 : 0.75;
+        } else if (isLikelySvgClose(c, ovRect)) {
+          matchKind = 'svg_icon';
+          isUnlabeledSvg = !rawText && (!rawLabel || rawLabel === 'icon-button' || rawLabel === 'close-button');
+          conf = inCorner ? 0.72 : 0.52;
+        } else if (rawText && /^(×|✕|✖|x)$/i.test(rawText)) {
+          matchKind = 'text_fallback';
+          conf = inCorner ? 0.88 : 0.7;
+        }
+        if (!matchKind) continue;
+
+        var existingId = parseInt(c.getAttribute('data-sky-id') || '-1', 10);
+        if (isNaN(existingId) || existingId <= 0) {
+          c.setAttribute('data-sky-id', String(nextId));
+          window.__skyElements[String(nextId)] = c;
+          existingId = nextId;
+          nextId++;
+        }
+        var cx = Math.max(0, Math.min(1, ((cRect.left + cRect.right) / 2) / Math.max(1, vw)));
+        var cy = Math.max(0, Math.min(1, ((cRect.top + cRect.bottom) / 2) / Math.max(1, vh)));
+        found.push({
+          label: (rawLabel || rawText || (isUnlabeledSvg ? 'svg-close-icon' : 'close')).slice(0, 60),
+          tag: c.tagName.toLowerCase(),
+          role: c.getAttribute('role') || '',
+          selector: buildSelector(c),
+          elementId: existingId,
+          matchKind: matchKind,
+          confidence: conf,
+          isUnlabeledSvg: isUnlabeledSvg,
+          normX: Math.round(cx * 1000) / 1000,
+          normY: Math.round(cy * 1000) / 1000,
+          inCorner: inCorner
+        });
+      }
+      found.sort(function(a, b) { return b.confidence - a.confidence; });
+      return found;
+    }
+
+    var nextOvId = 1;
+    for (var oi = 0; oi < ovCandidates.length && overlayInfos.length < 6; oi++) {
+      var ov = ovCandidates[oi];
+      if (!isRendered(ov)) continue;
+      var ovRect = ov.getBoundingClientRect();
+      if (ovRect.width < 120 || ovRect.height < 40) continue;
+      var visW = Math.max(0, Math.min(vw, ovRect.right) - Math.max(0, ovRect.left));
+      var visH = Math.max(0, Math.min(vh, ovRect.bottom) - Math.max(0, ovRect.top));
+      var coverage = (visW * visH) / Math.max(1, vw * vh);
+      if (coverage < 0.04) continue;
+
+      var ovSt = window.getComputedStyle(ov);
+      var ovPos = ovSt ? (ovSt.position || '') : '';
+      var ovZ = parseZIndex(ov);
+      var ovBg = ovSt ? (ovSt.backgroundColor || '') : '';
+      var ovText = (ov.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 110);
+      var ovHint = ((ov.id || '') + ' ' + (typeof ov.className === 'string' ? ov.className : '') + ' ' + (ov.getAttribute('role') || '')).toLowerCase();
+      var isBackdrop = (coverage >= 0.7 && ovText.length < 20) || (ovHint.indexOf('backdrop') >= 0 && ovText.length < 30);
+      if (isBackdrop && ovBg === 'rgba(0, 0, 0, 0)' && ovZ <= 0) continue;
+
+      var blocksCenter = !!(centerHit && (centerHit === ov || ov.contains(centerHit)));
+      var controls = inspectDismissControls(ov, ovRect, document);
+      var roleVal = ov.getAttribute('role') || '';
+      var ariaModal = ov.getAttribute('aria-modal') === 'true';
+
+      var kind = 'UNKNOWN';
+      var combinedOv = (ovHint + ' ' + ovText.toLowerCase());
+      if (isBackdrop) kind = 'BACKDROP';
+      else if (/(cookie|consent|gdpr|onetrust|didomi|sp_message|qc-cmp|usercentrics|privacy.?choice)/.test(combinedOv)) kind = 'COOKIE_CONSENT';
+      else if (/(paywall|subscriber.?only|membership.?required|unlock.?article)/.test(combinedOv)) kind = 'PAYWALL';
+      else if (/(newsletter|subscribe|mailing.?list|email.?updates|sign.?up.?for|inbox)/.test(combinedOv)) kind = 'NEWSLETTER';
+      else if (/(promo|offer|deal|discount|limited.?time|interstitial|ad-modal|piano|tp-modal)/.test(combinedOv)) kind = 'PROMOTIONAL';
+      else if (roleVal === 'dialog' || ariaModal || ovHint.indexOf('modal') >= 0 || ovHint.indexOf('dialog') >= 0) kind = 'DIALOG';
+      else if (ovPos === 'fixed' && coverage >= 0.45) kind = 'PROMOTIONAL';
+      else if (ovPos === 'fixed') kind = 'FIXED_BANNER';
+      else if (ovPos === 'sticky') kind = 'STICKY_HEADER';
+
+      // Ignore regular sticky headers that don't block content and have low coverage
+      if (kind === 'STICKY_HEADER' && coverage < 0.22 && !blocksCenter) continue;
+
+      ov.setAttribute('data-sky-overlay-id', String(nextOvId));
+      window.__skyOverlays[String(nextOvId)] = ov;
+      if (ovText) overlays.push(ovText.slice(0, 90));
+      overlayInfos.push({
+        id: nextOvId,
+        kind: kind,
+        role: roleVal,
+        ariaModal: ariaModal,
+        containerSelector: buildSelector(ov),
+        textPreview: ovText,
+        zIndex: ovZ,
+        position: ovPos,
+        viewportCoverage: Math.round(coverage * 1000) / 1000,
+        blocksCenter: blocksCenter,
+        isBackdrop: isBackdrop,
+        dismissControls: controls,
+        left: Math.round(ovRect.left),
+        top: Math.round(ovRect.top),
+        right: Math.round(ovRect.right),
+        bottom: Math.round(ovRect.bottom)
+      });
+      nextOvId++;
+    }
+
     var rawText = '';
     if (document.body) {
       rawText = (document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 3800);
@@ -564,14 +849,20 @@ class DomObserver {
     return JSON.stringify({
       url: location.href || '',
       title: document.title || '',
+      readyState: document.readyState || '',
       scrollX: Math.round(sx),
       scrollY: Math.round(sy),
+      maxScrollX: Math.round(maxSx),
       maxScrollY: Math.round(maxSy),
+      docWidth: Math.round(docW),
+      docHeight: Math.round(docH),
       viewportWidth: Math.round(vw),
       viewportHeight: Math.round(vh),
       text: rawText,
       headings: headings,
+      headingNodes: headingNodes,
       overlays: overlays,
+      overlayInfos: overlayInfos,
       validationErrors: validationErrors,
       hasCanvas: hasCanvas,
       scrollContainers: scrollContainers,
@@ -579,7 +870,7 @@ class DomObserver {
       offscreenLinks: offscreenLinks
     });
   } catch (e) {
-    return JSON.stringify({ url: location.href || '', title: document.title || '', text: '', headings: [], overlays: [], validationErrors: [], hasCanvas: false, scrollContainers: [], elements: [], offscreenLinks: [] });
+    return JSON.stringify({ url: location.href || '', title: document.title || '', readyState: '', text: '', headings: [], headingNodes: [], overlays: [], overlayInfos: [], validationErrors: [], hasCanvas: false, scrollContainers: [], elements: [], offscreenLinks: [] });
   }
 })();
 """

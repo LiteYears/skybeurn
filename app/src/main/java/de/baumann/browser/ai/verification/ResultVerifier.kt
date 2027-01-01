@@ -72,9 +72,9 @@ class ResultVerifier {
                 val hostMatch = targetHost.isNotBlank() && (afterHost == targetHost || afterHost.endsWith(".$targetHost"))
                 val changed = after.url != before.url && after.url.isNotBlank()
                 when {
-                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is ${after.url}", 0.95f)
-                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded ${after.url}", 0.72f)
-                    else -> VerificationResult(false, "Loaded $targetUrl", "URL remained ${after.url}", 0.8f, retryable = true)
+                    hostMatch -> VerificationResult(true, "Loaded $targetHost", "Active URL is ${after.url}", 0.95f, stateChanged = changed)
+                    changed -> VerificationResult(true, "Loaded $targetUrl", "Redirected/loaded ${after.url}", 0.72f, stateChanged = true)
+                    else -> VerificationResult(false, "Loaded $targetUrl", "URL remained ${after.url}", 0.8f, retryable = true, failureCause = de.baumann.browser.ai.model.FailureCause.LOADING_OR_TRANSITION)
                 }
             }
             BrowserOperation.READ_PAGE -> {
@@ -82,8 +82,9 @@ class ResultVerifier {
                 VerificationResult(
                     passed = ok,
                     expected = "Readable DOM snapshot",
-                    actual = "${after.elements.size} elements, ${after.visibleText.length} chars",
-                    confidence = if (ok) 0.9f else 0.5f
+                    actual = "${after.elements.size} elements, ${after.visibleText.length} chars, ${after.overlayInfos.size} overlays",
+                    confidence = if (ok) 0.9f else 0.5f,
+                    failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.LOADING_OR_TRANSITION
                 )
             }
             BrowserOperation.CLICK_ELEMENT,
@@ -92,20 +93,54 @@ class ResultVerifier {
                 val textChanged = after.visibleText != before.visibleText
                 val elemDelta = after.elements.size != before.elements.size
                 val scrollChanged = after.scrollY != before.scrollY
-                val stateChanged = after.elements.map { it.stateFlags } != before.elements.map { it.stateFlags }
-                val overlayChanged = after.overlays.size != before.overlays.size
-                if (urlChanged || textChanged || elemDelta || scrollChanged || stateChanged || overlayChanged) {
+                val stateChangedFlags = after.elements.map { it.stateFlags } != before.elements.map { it.stateFlags }
+                val overlayChanged = after.overlays.size != before.overlays.size ||
+                    after.overlayInfos.size != before.overlayInfos.size ||
+                    after.overlayFingerprint != before.overlayFingerprint
+                val overlayRemoved = de.baumann.browser.ai.browser.BrowserStateSynchronizer.didOverlayDisappear(before, after)
+                val coveredBy = result.data["coveredBy"].orEmpty()
+                val anyChange = urlChanged || textChanged || elemDelta || scrollChanged || stateChangedFlags || overlayChanged
+                if (anyChange) {
                     val evidence = buildList {
                         if (urlChanged) add("URL changed")
-                        if (overlayChanged) add("overlays ${before.overlays.size}->${after.overlays.size}")
-                        if (stateChanged && !elemDelta) add("control state changed")
+                        if (overlayRemoved) add("overlay removed")
+                        else if (overlayChanged) add("overlays ${before.overlayInfos.size.coerceAtLeast(before.overlays.size)}->${after.overlayInfos.size.coerceAtLeast(after.overlays.size)}")
+                        if (stateChangedFlags && !elemDelta) add("control state changed")
                         if (elemDelta) add("elements ${before.elements.size}->${after.elements.size}")
                         if (scrollChanged) add("scrollY ${before.scrollY}->${after.scrollY}")
                         if (textChanged && !urlChanged) add("DOM text updated")
                     }.joinToString(", ")
-                    VerificationResult(true, "UI state responds to click", evidence, 0.90f)
+                    VerificationResult(
+                        passed = true,
+                        expected = "UI state responds to click",
+                        actual = evidence,
+                        confidence = 0.92f,
+                        stateChanged = true,
+                        overlayRemoved = overlayRemoved
+                    )
                 } else {
-                    VerificationResult(true, "Click dispatched", "Click sent; no major DOM delta observed yet", 0.50f)
+                    val cause = when {
+                        coveredBy.isNotBlank() || after.blockingOverlays.isNotEmpty() ->
+                            de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
+                        action.operation == BrowserOperation.CLICK_AT ->
+                            de.baumann.browser.ai.model.FailureCause.WRONG_TARGET_OR_COORDS
+                        else ->
+                            de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE
+                    }
+                    val detail = if (coveredBy.isNotBlank()) {
+                        "Click blocked by '$coveredBy' with no DOM change"
+                    } else {
+                        "No DOM/viewport change observed after click"
+                    }
+                    VerificationResult(
+                        passed = false,
+                        expected = "UI state responds to click",
+                        actual = detail,
+                        confidence = 0.78f,
+                        retryable = false,
+                        failureCause = cause,
+                        stateChanged = false
+                    )
                 }
             }
             BrowserOperation.FILL_FIELD -> {
@@ -120,12 +155,19 @@ class ResultVerifier {
                     matched -> "Input value confirmed in DOM"
                     else -> "Input value did not match after dispatch"
                 }
+                val cause = when {
+                    validationMsg.isNotBlank() -> de.baumann.browser.ai.model.FailureCause.VALIDATION_ERROR
+                    !matched -> de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE
+                    else -> de.baumann.browser.ai.model.FailureCause.NONE
+                }
                 VerificationResult(
                     passed = matched && validationMsg.isBlank(),
                     expected = "Field receives requested valid value",
                     actual = detail,
                     confidence = if (matched) 0.95f else 0.8f,
-                    retryable = !matched && validationMsg.isBlank()
+                    retryable = !matched && validationMsg.isBlank(),
+                    failureCause = cause,
+                    stateChanged = matched
                 )
             }
             BrowserOperation.SELECT_OPTION -> {
@@ -135,33 +177,114 @@ class ResultVerifier {
                     expected = "Dropdown option selected",
                     actual = result.summary,
                     confidence = if (matched) 0.95f else 0.75f,
-                    retryable = !matched
+                    retryable = !matched,
+                    failureCause = if (matched) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE,
+                    stateChanged = matched
                 )
             }
             BrowserOperation.PRESS_ENTER -> {
                 val urlChanged = after.url != before.url
                 val submitted = result.data["submittedForm"] == "true"
-                if (urlChanged || submitted || after.visibleText != before.visibleText) {
+                val textChanged = after.visibleText != before.visibleText
+                if (urlChanged || submitted || textChanged) {
                     VerificationResult(
                         passed = true,
                         expected = "Form submits or Enter handled",
                         actual = if (urlChanged) "Navigated to ${after.url}" else "Form submission dispatched",
-                        confidence = if (urlChanged) 0.92f else 0.7f
+                        confidence = if (urlChanged) 0.92f else 0.75f,
+                        stateChanged = urlChanged || textChanged
                     )
                 } else {
-                    VerificationResult(true, "Enter dispatched", "No navigation detected after Enter", 0.45f)
+                    VerificationResult(
+                        passed = false,
+                        expected = "Form submits or Enter handled",
+                        actual = "No navigation or DOM change after Enter",
+                        confidence = 0.7f,
+                        retryable = false,
+                        failureCause = de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE,
+                        stateChanged = false
+                    )
                 }
             }
             BrowserOperation.PRESS_KEY -> {
+                val key = action.arguments["key"].orEmpty()
+                val isEscape = key.equals("Escape", ignoreCase = true)
+                val hadOverlay = before.overlayInfos.isNotEmpty() || before.overlays.isNotEmpty()
+                val overlayRemoved = hadOverlay && de.baumann.browser.ai.browser.BrowserStateSynchronizer.didOverlayDisappear(before, after)
                 val uiChanged = after.url != before.url ||
+                    overlayRemoved ||
                     after.overlays.size != before.overlays.size ||
+                    after.overlayInfos.size != before.overlayInfos.size ||
                     after.elements.size != before.elements.size ||
                     after.visibleText != before.visibleText
+                if (isEscape && hadOverlay && !overlayRemoved) {
+                    VerificationResult(
+                        passed = false,
+                        expected = "Escape dismisses active overlay",
+                        actual = "Overlay remained visible after Escape",
+                        confidence = 0.88f,
+                        retryable = false,
+                        failureCause = de.baumann.browser.ai.model.FailureCause.OVERLAY_NOT_DISMISSED,
+                        stateChanged = false,
+                        overlayRemoved = false
+                    )
+                } else {
+                    VerificationResult(
+                        passed = true,
+                        expected = "Key '$key' dispatched",
+                        actual = when {
+                            overlayRemoved -> "Overlay dismissed via $key"
+                            uiChanged -> "${result.summary} (UI updated)"
+                            else -> result.summary
+                        },
+                        confidence = if (uiChanged) 0.9f else 0.6f,
+                        stateChanged = uiChanged,
+                        overlayRemoved = overlayRemoved
+                    )
+                }
+            }
+            BrowserOperation.DISMISS_OVERLAY -> {
+                val targetId = action.arguments["overlayId"]?.toIntOrNull()
+                val hadOverlay = before.overlayInfos.isNotEmpty() || before.overlays.isNotEmpty()
+                val removed = if (hadOverlay) {
+                    de.baumann.browser.ai.browser.BrowserStateSynchronizer.didOverlayDisappear(before, after, targetId)
+                } else {
+                    result.data["removed"] == "true"
+                }
+                val anyChange = removed || after.overlayFingerprint != before.overlayFingerprint || after.visibleText != before.visibleText
+                if (removed) {
+                    VerificationResult(
+                        passed = true,
+                        expected = "Overlay removed",
+                        actual = "Overlay dismissed and verified absent (${result.data["strategy"].orEmpty()})",
+                        confidence = 0.96f,
+                        stateChanged = true,
+                        overlayRemoved = true
+                    )
+                } else {
+                    VerificationResult(
+                        passed = false,
+                        expected = "Overlay removed",
+                        actual = "Overlay still present after ${result.data["strategy"].orEmpty().ifBlank { "dismiss" }} attempt",
+                        confidence = 0.88f,
+                        retryable = false,
+                        failureCause = de.baumann.browser.ai.model.FailureCause.OVERLAY_NOT_DISMISSED,
+                        stateChanged = anyChange,
+                        overlayRemoved = false
+                    )
+                }
+            }
+            BrowserOperation.EXTRACT_CONTENT -> {
+                val chars = result.data["charCount"]?.toIntOrNull() ?: 0
+                val ok = chars > 0 || result.data["excerpt"].orEmpty().isNotBlank()
                 VerificationResult(
-                    passed = true,
-                    expected = "Key '${action.arguments["key"].orEmpty()}' dispatched",
-                    actual = if (uiChanged) "${result.summary} (UI updated)" else result.summary,
-                    confidence = if (uiChanged) 0.88f else 0.65f
+                    passed = ok,
+                    expected = "Extract underlying DOM content",
+                    actual = if (ok) "Extracted $chars chars directly from DOM" else "No matching content found in DOM",
+                    confidence = if (ok) 0.92f else 0.7f,
+                    retryable = false,
+                    failureCause = if (ok) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.ELEMENT_NOT_FOUND,
+                    targetVisible = ok
                 )
             }
             BrowserOperation.SCROLL -> {
@@ -174,19 +297,42 @@ class ResultVerifier {
                 val maxPos = result.data["maxPos"]?.toIntOrNull() ?: before.maxScrollY
                 val dir = action.arguments["direction"]?.lowercase() ?: "down"
                 val scrolledToTarget = result.data["scrolledToTarget"] == "true"
+                val targetVisible = result.data["targetVisible"] == "true"
+                val contentExpanded = result.data["contentExpanded"] == "true" ||
+                    (after.docHeight > before.docHeight + 40) ||
+                    (after.maxScrollY > before.maxScrollY + 40)
+                val requestedTarget = !action.arguments["targetText"].isNullOrBlank() || !action.arguments["heading"].isNullOrBlank()
                 val moved = when {
                     scrolledToTarget -> true
+                    contentExpanded -> true
                     dir in setOf("down", "bottom", "right") -> afterPos > beforePos || beforePos >= maxPos
                     dir in setOf("up", "top", "left") -> afterPos < beforePos || beforePos <= 0
                     else -> afterPos != beforePos
                 }
+                val passed = if (requestedTarget && result.data.containsKey("targetVisible")) {
+                    targetVisible
+                } else {
+                    moved
+                }
                 val axisLabel = result.data["axis"]?.uppercase() ?: "Y"
+                val extra = buildString {
+                    if (contentExpanded) append(" [lazy-loaded]")
+                    if (scrolledToTarget) append(if (targetVisible) " [target visible]" else " [target occluded/hidden]")
+                }
                 VerificationResult(
-                    passed = moved,
-                    expected = "Scroll $dir",
-                    actual = "scroll$axisLabel $beforePos -> $afterPos (max=$maxPos)",
-                    confidence = if (moved) 0.92f else 0.65f,
-                    retryable = !moved
+                    passed = passed,
+                    expected = if (requestedTarget) "Locate and reveal target section" else "Scroll $dir",
+                    actual = "scroll$axisLabel $beforePos -> $afterPos (max=$maxPos)$extra",
+                    confidence = if (passed) 0.92f else 0.72f,
+                    retryable = !passed && !scrolledToTarget,
+                    failureCause = when {
+                        passed -> de.baumann.browser.ai.model.FailureCause.NONE
+                        scrolledToTarget && !targetVisible -> de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING
+                        else -> de.baumann.browser.ai.model.FailureCause.SCROLL_STUCK
+                    },
+                    stateChanged = afterPos != beforePos || contentExpanded,
+                    contentExpanded = contentExpanded,
+                    targetVisible = targetVisible
                 )
             }
             BrowserOperation.GO_BACK, BrowserOperation.GO_FORWARD -> {
@@ -195,14 +341,16 @@ class ResultVerifier {
                     passed = changed,
                     expected = "History navigation updates URL",
                     actual = "${before.url} -> ${after.url}",
-                    confidence = if (changed) 0.9f else 0.55f
+                    confidence = if (changed) 0.9f else 0.65f,
+                    failureCause = if (changed) de.baumann.browser.ai.model.FailureCause.NONE else de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE,
+                    stateChanged = changed
                 )
             }
-            BrowserOperation.RELOAD -> VerificationResult(true, "Tab reloaded", after.url.ifBlank { "Reload complete" }, 0.85f)
+            BrowserOperation.RELOAD -> VerificationResult(true, "Tab reloaded", after.url.ifBlank { "Reload complete" }, 0.85f, stateChanged = true)
             BrowserOperation.NEW_TAB,
             BrowserOperation.SWITCH_TAB,
             BrowserOperation.CLOSE_TAB,
-            BrowserOperation.LIST_TABS -> VerificationResult(true, "Tab operation complete", result.summary, 0.9f)
+            BrowserOperation.LIST_TABS -> VerificationResult(true, "Tab operation complete", result.summary, 0.9f, stateChanged = true)
             BrowserOperation.CAPTURE_SCREENSHOT -> {
                 val hasSize = (result.data["width"]?.toIntOrNull() ?: 0) > 0
                 VerificationResult(hasSize, "Screenshot captured", result.summary, if (hasSize) 0.95f else 0.8f)
@@ -211,7 +359,10 @@ class ResultVerifier {
                 val count = result.data["regionCount"]?.toIntOrNull() ?: 0
                 VerificationResult(true, "OCR text map scanned", "$count text regions found", if (count > 0) 0.92f else 0.6f)
             }
-            BrowserOperation.WAIT_FOR_IDLE -> VerificationResult(true, "Wait elapsed", result.summary, 0.8f)
+            BrowserOperation.WAIT_FOR_IDLE -> {
+                val changed = after.visibleText != before.visibleText || after.overlayFingerprint != before.overlayFingerprint || after.docHeight != before.docHeight
+                VerificationResult(true, "Wait elapsed", result.summary, 0.8f, stateChanged = changed)
+            }
         }
     }
 

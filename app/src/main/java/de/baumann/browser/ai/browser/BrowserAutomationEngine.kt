@@ -39,12 +39,13 @@ class BrowserAutomationEngine(
     private val ocrEngine: VisionOcrEngine = VisionOcrEngine(),
     private val cursorProvider: () -> CursorController? = { null },
     private val isCursorEnabled: () -> Boolean = { true },
-    private val typingSpeedProvider: () -> TypingSpeed = { TypingSpeed.NATURAL }
+    private val typingSpeedProvider: () -> TypingSpeed = { TypingSpeed.NATURAL },
+    private val onStateInvalidated: (de.baumann.browser.ai.model.InvalidationReason) -> Unit = {}
 ) : BrowserActionExecutor {
 
     override suspend fun execute(action: AgentAction.Browser): ActionResult {
         val cursor = if (isCursorEnabled()) cursorProvider() else null
-        return when (action.operation) {
+        val result = when (action.operation) {
             BrowserOperation.NAVIGATE -> navigate(action.arguments["url"].orEmpty(), cursor)
             BrowserOperation.READ_PAGE -> readPage(cursor)
             BrowserOperation.CLICK_ELEMENT -> clickElement(
@@ -86,6 +87,19 @@ class BrowserAutomationEngine(
                 containerId = action.arguments["containerId"]?.toIntOrNull(),
                 amount = action.arguments["amount"] ?: "medium",
                 targetText = action.arguments["targetText"],
+                heading = action.arguments["heading"],
+                cursor = cursor
+            )
+            BrowserOperation.DISMISS_OVERLAY -> dismissOverlay(
+                overlayId = action.arguments["overlayId"]?.toIntOrNull(),
+                strategy = action.arguments["strategy"] ?: "auto",
+                elementId = action.arguments["elementId"]?.toIntOrNull(),
+                selector = action.arguments["selector"],
+                labelMatch = action.arguments["label"],
+                cursor = cursor
+            )
+            BrowserOperation.EXTRACT_CONTENT -> extractContent(
+                query = action.arguments["query"] ?: action.arguments["section"] ?: action.arguments["heading"],
                 cursor = cursor
             )
             BrowserOperation.GO_BACK -> historyAction(forward = false, cursor = cursor)
@@ -99,6 +113,25 @@ class BrowserAutomationEngine(
             BrowserOperation.OCR_SCREEN -> ocrScreen(cursor)
             BrowserOperation.WAIT_FOR_IDLE -> waitForIdle(action.arguments["ms"]?.toLongOrNull() ?: 600L)
         }
+        // Explicitly invalidate cached browser state after any layout/navigation/input action.
+        when (action.operation) {
+            BrowserOperation.NAVIGATE, BrowserOperation.GO_BACK, BrowserOperation.GO_FORWARD, BrowserOperation.RELOAD ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.NAVIGATION)
+            BrowserOperation.SCROLL ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.SCROLL)
+            BrowserOperation.CLICK_ELEMENT, BrowserOperation.CLICK_AT ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.CLICK)
+            BrowserOperation.FILL_FIELD, BrowserOperation.SELECT_OPTION ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.INPUT)
+            BrowserOperation.PRESS_ENTER, BrowserOperation.PRESS_KEY ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.KEY_PRESS)
+            BrowserOperation.DISMISS_OVERLAY ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.MODAL_TRANSITION)
+            BrowserOperation.NEW_TAB, BrowserOperation.SWITCH_TAB, BrowserOperation.CLOSE_TAB ->
+                onStateInvalidated(de.baumann.browser.ai.model.InvalidationReason.TAB_SWITCH)
+            else -> Unit
+        }
+        return result
     }
 
     private suspend fun navigate(rawUrl: String, cursor: CursorController?): ActionResult {
@@ -648,6 +681,7 @@ class BrowserAutomationEngine(
         containerId: Int?,
         amount: String,
         targetText: String?,
+        heading: String? = null,
         cursor: CursorController?
     ): ActionResult {
         val webView = tabBridge.activeWebView()
@@ -661,34 +695,116 @@ class BrowserAutomationEngine(
         }
         val horizontal = dir == "left" || dir == "right"
 
-        // Direct scroll-to-text mode when requested
-        if (!targetText.isNullOrBlank()) {
-            val quoted = JSONObject.quote(targetText.trim().lowercase())
+        // Heading-based or target-text navigation with visibility & occlusion verification
+        val sectionQuery = heading?.takeIf { it.isNotBlank() } ?: targetText?.takeIf { it.isNotBlank() }
+        val preferHeading = !heading.isNullOrBlank()
+        if (sectionQuery != null) {
+            val quoted = JSONObject.quote(sectionQuery.trim().lowercase())
             val findAndScroll = """
 (function() {
   var q = $quoted;
-  var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
-  var node;
-  while ((node = walker.nextNode())) {
-    var txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim().toLowerCase();
-    if (txt && txt.indexOf(q) >= 0) {
+  var preferHeading = ${if (preferHeading) "true" else "false"};
+  var targetEl = null;
+  var foundText = '';
+  var matchedTag = '';
+
+  function isExcluded(el) {
+    if (!el) return true;
+    var tag = (el.tagName || '').toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript') return true;
+    if (el.closest && el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [class*="newsletter" i]')) {
+      return false; // still inspect if explicitly asked, just lower priority
+    }
+    return false;
+  }
+
+  // 1. Check headings hierarchy first (h1..h6)
+  var headings = document.querySelectorAll('h1, h2, h3, h4, h5, h6');
+  var bestHScore = 0;
+  for (var hi = 0; hi < headings.length; hi++) {
+    var h = headings[hi];
+    var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+    var hl = ht.toLowerCase();
+    if (!hl || hl.indexOf(q) < 0) continue;
+    var hScore = hl === q ? 100 : (hl.indexOf(q) === 0 ? 85 : 65);
+    if (h.closest && h.closest('article, main')) hScore += 15;
+    if (hScore > bestHScore) { bestHScore = hScore; targetEl = h; foundText = ht.slice(0, 70); matchedTag = h.tagName.toLowerCase(); }
+  }
+
+  // 2. Fallback to text nodes (preferring main/article over nav/footer/overlays)
+  if (!targetEl && !preferHeading) {
+    var walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, null);
+    var node;
+    var bestScore = 0;
+    while ((node = walker.nextNode())) {
       var el = node.parentElement;
-      if (el && el.scrollIntoView) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-        return JSON.stringify({ ok: true, found: txt.slice(0, 60) });
-      }
+      if (!el || isExcluded(el)) continue;
+      var txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      var low = txt.toLowerCase();
+      if (!low || low.indexOf(q) < 0) continue;
+      var score = low === q ? 90 : (low.length < 120 ? 70 : 50);
+      if (el.closest && el.closest('article, main')) score += 20;
+      if (el.closest && el.closest('nav, footer, [role="dialog"], [class*="cookie" i]')) score -= 25;
+      if (score > bestScore) { bestScore = score; targetEl = el; foundText = txt.slice(0, 70); matchedTag = (el.tagName || '').toLowerCase(); }
     }
   }
-  return JSON.stringify({ ok: false });
+
+  if (!targetEl) return JSON.stringify({ ok: false });
+  var beforeY = Math.round(window.scrollY || 0);
+  targetEl.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+  window.__skyScrollTarget = targetEl;
+  return JSON.stringify({ ok: true, found: foundText, tag: matchedTag, beforeY: beforeY });
 })();
 """
             val found = evalJson(webView, findAndScroll)
             if (found?.optBoolean("ok") == true) {
                 cursor?.playScroll(dir)
-                delay(240L)
+                delay(180L)
+                // Re-measure target after potential dynamic layout shift and verify visibility/occlusion
+                val verifyJs = """
+(function() {
+  var el = window.__skyScrollTarget;
+  if (!el) return JSON.stringify({ visible: false, afterY: Math.round(window.scrollY || 0) });
+  var r = el.getBoundingClientRect();
+  var vw = window.innerWidth || 1;
+  var vh = window.innerHeight || 1;
+  var inVp = r.bottom >= 0 && r.top <= vh && r.right >= 0 && r.left <= vw;
+  var cx = Math.max(1, Math.min(vw - 1, (Math.max(0, r.left) + Math.min(vw, r.right)) / 2));
+  var cy = Math.max(1, Math.min(vh - 1, (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2));
+  var hit = document.elementFromPoint ? document.elementFromPoint(cx, cy) : null;
+  var occluded = !!(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+  var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+  window.__skyScrollTarget = null;
+  return JSON.stringify({
+    visible: inVp && !occluded,
+    inVp: inVp,
+    occluded: occluded,
+    afterY: Math.round(window.scrollY || 0),
+    maxY: Math.max(0, Math.round(docH - vh))
+  });
+})();
+"""
+                val vRes = evalJson(webView, verifyJs)
+                val targetVisible = vRes?.optBoolean("visible", true) ?: true
+                val occluded = vRes?.optBoolean("occluded", false) ?: false
+                val beforeY = found.optInt("beforeY", 0)
+                val afterY = vRes?.optInt("afterY", beforeY) ?: beforeY
+                val maxY = vRes?.optInt("maxY", afterY) ?: afterY
+                val foundTxt = found.optString("found", sectionQuery)
                 return ActionResult.Success(
-                    summary = "Scrolled to '${found.optString("found", targetText)}'",
-                    data = mapOf("direction" to dir, "scrolledToTarget" to "true")
+                    summary = "Scrolled to '${foundTxt}' (${if (targetVisible) "visible" else if (occluded) "occluded by overlay" else "outside viewport"})",
+                    data = mapOf(
+                        "direction" to dir,
+                        "scrolledToTarget" to "true",
+                        "targetVisible" to targetVisible.toString(),
+                        "occluded" to occluded.toString(),
+                        "beforeY" to beforeY.toString(),
+                        "afterY" to afterY.toString(),
+                        "beforePos" to beforeY.toString(),
+                        "afterPos" to afterY.toString(),
+                        "maxPos" to maxY.toString(),
+                        "matchedTag" to found.optString("tag")
+                    )
                 )
             }
         }
@@ -717,8 +833,10 @@ class BrowserAutomationEngine(
       document.querySelector('[data-sky-scroll-id="' + explicitId + '"]');
   }
 
-  var winMaxY = Math.max(0, Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0) - (window.innerHeight || 0));
-  var winMaxX = Math.max(0, Math.max(document.body ? document.body.scrollWidth : 0, document.documentElement ? document.documentElement.scrollWidth : 0) - (window.innerWidth || 0));
+  var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+  var docW = Math.max(document.body ? document.body.scrollWidth : 0, document.documentElement ? document.documentElement.scrollWidth : 0);
+  var winMaxY = Math.max(0, docH - (window.innerHeight || 0));
+  var winMaxX = Math.max(0, docW - (window.innerWidth || 0));
 
   if (!target) {
     // Prefer visible dialog/modal scrollers first.
@@ -785,13 +903,14 @@ class BrowserAutomationEngine(
     requestAnimationFrame(step);
   }
 
-  return JSON.stringify({ ok: true, isWin: isWin, label: label, before: Math.round(before), targetPos: Math.round(dest), maxPos: Math.round(maxPos), axis: isHoriz ? 'x' : 'y' });
+  return JSON.stringify({ ok: true, isWin: isWin, label: label, before: Math.round(before), targetPos: Math.round(dest), maxPos: Math.round(maxPos), beforeDocH: Math.round(docH), axis: isHoriz ? 'x' : 'y' });
 })();
 """
         val initRes = evalJson(webView, initScript)
             ?: return ActionResult.Failed("Scroll execution failed")
         val label = initRes.optString("label", "window")
         val before = initRes.optInt("before", 0)
+        val beforeDocH = initRes.optInt("beforeDocH", 0)
         val maxPos = initRes.optInt("maxPos", 0)
         val axis = initRes.optString("axis", "y")
 
@@ -806,29 +925,254 @@ class BrowserAutomationEngine(
             if (done) break
             delay(35L)
         }
+        // Brief settle to detect lazy-loaded content / infinite scroll height growth
+        delay(120L)
 
-        val afterScript = if (horizontal) {
-            "Math.round(window.__skyActiveScroller ? window.__skyActiveScroller.scrollLeft : (window.scrollX || 0));"
-        } else {
-            "Math.round(window.__skyActiveScroller ? window.__skyActiveScroller.scrollTop : (window.scrollY || 0));"
-        }
-        val after = withContext(Dispatchers.Main.immediate) {
-            domObserver.evaluateJs(webView, afterScript)?.toIntOrNull() ?: initRes.optInt("targetPos", before)
-        }
+        val afterScript = """
+(function() {
+  var sc = window.__skyActiveScroller;
+  var pos = ${if (horizontal) "sc ? sc.scrollLeft : (window.scrollX || 0)" else "sc ? sc.scrollTop : (window.scrollY || 0)"};
+  var docH = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+  var newMax = sc ? Math.max(0, ${if (horizontal) "sc.scrollWidth - sc.clientWidth" else "sc.scrollHeight - sc.clientHeight"}) : Math.max(0, docH - (window.innerHeight || 0));
+  return JSON.stringify({ pos: Math.round(pos), docH: Math.round(docH), maxPos: Math.round(newMax) });
+})();
+"""
+        val afterRes = evalJson(webView, afterScript)
+        val after = afterRes?.optInt("pos", initRes.optInt("targetPos", before)) ?: before
+        val afterDocH = afterRes?.optInt("docH", beforeDocH) ?: beforeDocH
+        val afterMax = afterRes?.optInt("maxPos", maxPos) ?: maxPos
+        val contentExpanded = (afterDocH > beforeDocH + 40) || (afterMax > maxPos + 40)
         val where = if (label == "window") "" else " [$label]"
+        val lazySuffix = if (contentExpanded) " [lazy-loaded: docH $beforeDocH->$afterDocH]" else ""
         return ActionResult.Success(
-            summary = "Scrolled $dir$where (${axis}: $before -> $after / $maxPos)",
+            summary = "Scrolled $dir$where (${axis}: $before -> $after / $afterMax)$lazySuffix",
             data = mapOf(
                 "direction" to dir,
                 "axis" to axis,
                 "container" to label,
                 "beforePos" to before.toString(),
                 "afterPos" to after.toString(),
-                "maxPos" to maxPos.toString(),
+                "maxPos" to afterMax.toString(),
                 "beforeY" to before.toString(),
-                "afterY" to after.toString()
+                "afterY" to after.toString(),
+                "contentExpanded" to contentExpanded.toString()
             )
         )
+    }
+
+    private suspend fun dismissOverlay(
+        overlayId: Int?,
+        strategy: String,
+        elementId: Int?,
+        selector: String?,
+        labelMatch: String?,
+        cursor: CursorController?
+    ): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        val strat = strategy.lowercase()
+        cursor?.setStatusLabel("Dismissing overlay…")
+
+        // Escape strategy (single dispatch + verify removal)
+        if (strat == "escape") {
+            pressKey("Escape", null, cursor)
+            delay(180L)
+            val removed = checkOverlayRemoved(webView, overlayId)
+            return ActionResult.Success(
+                summary = if (removed) "Dismissed overlay via Escape" else "Escape dispatched; overlay still visible",
+                data = mapOf("strategy" to "escape", "removed" to removed.toString())
+            )
+        }
+
+        // Outside backdrop click strategy
+        if (strat == "outside") {
+            val outsideJs = """
+(function() {
+  var ov = ${if (overlayId != null) "(window.__skyOverlays && window.__skyOverlays['$overlayId']) || document.querySelector('[data-sky-overlay-id=\"$overlayId\"]')" else "document.querySelector('[data-sky-overlay-id], [role=\"dialog\"], [aria-modal=\"true\"]')"};
+  var ptX = 12, ptY = 12;
+  if (ov) {
+    var r = ov.getBoundingClientRect();
+    if (r.top > 20) { ptX = (window.innerWidth || 300) / 2; ptY = Math.max(8, r.top / 2); }
+    else if (r.left > 20) { ptX = Math.max(8, r.left / 2); ptY = (window.innerHeight || 500) / 2; }
+  }
+  var hit = document.elementFromPoint ? document.elementFromPoint(ptX, ptY) : document.body;
+  if (hit && hit.click) hit.click();
+  return JSON.stringify({ ok: true, hit: hit ? (hit.tagName || '').toLowerCase() : '' });
+})();
+"""
+            evalJson(webView, outsideJs)
+            delay(180L)
+            val removed = checkOverlayRemoved(webView, overlayId)
+            return ActionResult.Success(
+                summary = if (removed) "Dismissed overlay via outside click" else "Outside click did not remove overlay",
+                data = mapOf("strategy" to "outside", "removed" to removed.toString())
+            )
+        }
+
+        // Explicit elementId/selector/label click inside overlay first
+        if (elementId != null || !selector.isNullOrBlank() || !labelMatch.isNullOrBlank()) {
+            val res = clickElement(elementId, selector, labelMatch, cursor)
+            if (res is ActionResult.Success) {
+                delay(180L)
+                val removed = checkOverlayRemoved(webView, overlayId)
+                return ActionResult.Success(
+                    summary = if (removed) "Dismissed overlay via '${res.data["clickedLabel"] ?: strat}'" else "Clicked '${res.data["clickedLabel"] ?: strat}' but overlay remained",
+                    data = mapOf("strategy" to strat, "removed" to removed.toString())
+                )
+            }
+        }
+
+        // Auto/semantic/dom/svg inspection inside the actual overlay container
+        val dismissScript = """
+(function() {
+  var strat = ${JSONObject.quote(strat)};
+  var ovId = ${overlayId ?: -1};
+  var ov = ovId >= 0 ? ((window.__skyOverlays && window.__skyOverlays[String(ovId)]) || document.querySelector('[data-sky-overlay-id="' + ovId + '"]')) : null;
+  if (!ov) {
+    ov = document.querySelector('[data-sky-overlay-id="1"]') ||
+      document.querySelector('[role="dialog"], [aria-modal="true"], dialog[open], [class*="newsletter" i], [class*="cookie" i], [class*="consent" i]');
+  }
+  if (!ov) return JSON.stringify({ ok: false, reason: 'No overlay container found' });
+
+  var semanticRe = /\b(close|dismiss|no\s+thanks|maybe\s+later|not\s+now|skip|reject(\s+all)?|decline|continue(\s+without|\s+reading|\s+to\s+site)?|got\s+it|accept(\s+all)?|agree|cancel)\b|^[×✕✖x]$/i;
+  var attrRe = /(close|dismiss|cancel|skip|reject|opt.?out|modal.?x|btn.?x)/i;
+  var ovRect = ov.getBoundingClientRect();
+  var candidates = ov.querySelectorAll('button, a, [role="button"], [tabindex], [data-dismiss], [class*="close" i]');
+  var best = null;
+  var bestScore = 0;
+
+  for (var i = 0; i < candidates.length && i < 60; i++) {
+    var c = candidates[i];
+    var r = c.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) continue;
+    var st = window.getComputedStyle(c);
+    if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.02)) continue;
+    var label = ((c.getAttribute('aria-label') || '') + ' ' + (c.getAttribute('title') || '') + ' ' + (c.innerText || c.textContent || '')).replace(/\s+/g, ' ').trim();
+    var attrs = ((typeof c.className === 'string' ? c.className : '') + ' ' + (c.id || '') + ' ' + (c.getAttribute('data-testid') || '') + ' ' + (c.getAttribute('data-dismiss') || '')).toLowerCase();
+    var nearRight = r.right >= ovRect.right - Math.max(100, ovRect.width * 0.25);
+    var nearTop = r.top <= ovRect.top + Math.max(100, ovRect.height * 0.25);
+    var inCorner = nearRight && nearTop;
+    var hasSvg = !!(c.querySelector && c.querySelector('svg path, svg line, svg polyline, svg polygon'));
+    var score = 0;
+    if ((strat === 'auto' || strat === 'semantic') && label && semanticRe.test(label)) {
+      score = /(close|dismiss|reject|no thanks|maybe later|not now|skip|decline)/i.test(label) ? 100 : 88;
+    } else if ((strat === 'auto' || strat === 'dom') && attrRe.test(attrs)) {
+      score = inCorner ? 85 : 75;
+    } else if ((strat === 'auto' || strat === 'svg') && hasSvg && r.width <= 96 && r.height <= 96) {
+      score = inCorner ? 70 : 48;
+    }
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+
+  if (!best) return JSON.stringify({ ok: false, reason: 'No matching dismiss control found in overlay for strategy ' + strat });
+  var lbl = (best.getAttribute('aria-label') || best.innerText || best.getAttribute('title') || 'close-control').replace(/\s+/g, ' ').trim().slice(0, 48);
+  var br = best.getBoundingClientRect();
+  best.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+  best.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  best.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+  best.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+  best.click();
+  return JSON.stringify({ ok: true, label: lbl, score: bestScore, left: br.left, top: br.top, right: br.right, bottom: br.bottom, vw: window.innerWidth || 1, vh: window.innerHeight || 1 });
+})();
+"""
+        val clicked = evalJson(webView, dismissScript)
+        if (clicked?.optBoolean("ok") != true) {
+            return ActionResult.Failed(clicked?.optString("reason") ?: "Could not dismiss overlay")
+        }
+        if (cursor != null) {
+            val (nx, ny, bounds) = computeNormalizedCoords(webView, clicked)
+            cursor.tapAtNormalized(nx, ny, label = "Dismiss ${clicked.optString("label", "overlay").take(14)}", bounds = bounds)
+        }
+        delay(220L)
+        val removed = checkOverlayRemoved(webView, overlayId)
+        val label = clicked.optString("label", "close-control")
+        return ActionResult.Success(
+            summary = if (removed) "Dismissed overlay via '$label'" else "Clicked '$label' inside overlay; verifying state",
+            data = mapOf("strategy" to strat, "label" to label, "removed" to removed.toString())
+        )
+    }
+
+    private suspend fun checkOverlayRemoved(webView: WebView, overlayId: Int?): Boolean {
+        val checkJs = """
+(function() {
+  var ovId = ${overlayId ?: -1};
+  var ov = ovId >= 0 ? ((window.__skyOverlays && window.__skyOverlays[String(ovId)]) || document.querySelector('[data-sky-overlay-id="' + ovId + '"]')) : null;
+  if (!ov) return true;
+  if (!ov.isConnected) return true;
+  var r = ov.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return true;
+  var st = window.getComputedStyle(ov);
+  return !!(st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05));
+})();
+"""
+        return withContext(Dispatchers.Main.immediate) {
+            domObserver.evaluateJs(webView, checkJs) == "true"
+        }
+    }
+
+    private suspend fun extractContent(query: String?, cursor: CursorController?): ActionResult {
+        val webView = tabBridge.activeWebView()
+            ?: return ActionResult.Failed("No active browser tab")
+        cursor?.setStatusLabel("Extracting content…")
+        val qQuoted = JSONObject.quote(query?.trim()?.lowercase().orEmpty())
+        val script = """
+(function() {
+  var q = $qQuoted;
+  function isOverlayNoise(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('[role="dialog"], [aria-modal="true"], dialog[open], [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [class*="newsletter" i], [class*="paywall" i], [class*="popup" i], script, style, noscript, nav, footer');
+  }
+  var root = document.querySelector('article') || document.querySelector('main') || document.body;
+  if (!root) return JSON.stringify({ ok: false, text: '', charCount: 0 });
+
+  var chunks = [];
+  if (q) {
+    var headings = root.querySelectorAll('h1, h2, h3, h4, h5, h6');
+    for (var hi = 0; hi < headings.length; hi++) {
+      var h = headings[hi];
+      if (isOverlayNoise(h)) continue;
+      var ht = (h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+      if (ht.toLowerCase().indexOf(q) >= 0) {
+        chunks.push(ht);
+        var sib = h.nextElementSibling;
+        var count = 0;
+        while (sib && count < 8) {
+          if (/^H[1-6]$/.test(sib.tagName) && count > 0) break;
+          if (!isOverlayNoise(sib)) {
+            var st = (sib.innerText || sib.textContent || '').replace(/\s+/g, ' ').trim();
+            if (st) chunks.push(st);
+          }
+          sib = sib.nextElementSibling;
+          count++;
+        }
+        break;
+      }
+    }
+  }
+  if (chunks.length === 0) {
+    var blocks = root.querySelectorAll('h1, h2, h3, p, li, tr');
+    for (var bi = 0; bi < blocks.length && chunks.join('\n').length < 3600; bi++) {
+      var b = blocks[bi];
+      if (isOverlayNoise(b)) continue;
+      var bt = (b.innerText || b.textContent || '').replace(/\s+/g, ' ').trim();
+      if (bt.length >= 12) chunks.push(bt);
+    }
+  }
+  var out = chunks.join('\n').slice(0, 3600);
+  return JSON.stringify({ ok: out.length > 0, charCount: out.length, excerpt: out });
+})();
+"""
+        val res = evalJson(webView, script)
+        val excerpt = res?.optString("excerpt", "").orEmpty()
+        val charCount = res?.optInt("charCount", excerpt.length) ?: 0
+        return if (charCount > 0) {
+            ActionResult.Success(
+                summary = "Extracted $charCount chars from DOM: ${excerpt.take(180)}",
+                data = mapOf("charCount" to charCount.toString(), "excerpt" to excerpt)
+            )
+        } else {
+            ActionResult.Failed("No extractable article content found in DOM")
+        }
     }
 
     private suspend fun ocrScreen(cursor: CursorController?): ActionResult {

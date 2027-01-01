@@ -46,6 +46,8 @@ class AiProviderClient(
         loopWarning: String? = null,
         planNotes: String = "",
         visitedUrls: List<String> = emptyList(),
+        structuredState: de.baumann.browser.ai.model.StructuredTaskState? = null,
+        forceToolChoice: Boolean = false,
         onStreamDelta: (String) -> Unit = {}
     ): Result<PlannedTurn> = withContext(Dispatchers.IO) {
         runCatching {
@@ -58,11 +60,13 @@ class AiProviderClient(
                 maxSteps = config.maxSteps,
                 loopWarning = loopWarning,
                 planNotes = planNotes,
-                visitedUrls = visitedUrls
+                visitedUrls = visitedUrls,
+                structuredState = structuredState
             )
 
             val endpoint = buildChatEndpoint(config.baseUrl)
             var includeScreenshot = screenshotDataUrl != null && config.enableVisionGrounding
+            var useRequiredToolChoice = forceToolChoice
             var attempt = 0
             val maxRetries = 2
             var lastError: Throwable? = null
@@ -88,7 +92,7 @@ class AiProviderClient(
                     .put("model", config.model)
                     .put("messages", messages)
                     .put("tools", AgentPromptPolicy.buildToolsSchema(config.enableDeviceAgent, config.enableVisionGrounding))
-                    .put("tool_choice", "auto")
+                    .put("tool_choice", if (useRequiredToolChoice) "required" else "auto")
                     .put("temperature", 0.15)
                     .put("max_tokens", 850)
                     .put("stream", true)
@@ -376,6 +380,8 @@ class AiProviderClient(
             "list_tabs" -> AgentAction.Browser(BrowserOperation.LIST_TABS, args)
             "capture_screenshot" -> AgentAction.Browser(BrowserOperation.CAPTURE_SCREENSHOT, args)
             "ocr_screen" -> AgentAction.Browser(BrowserOperation.OCR_SCREEN, args)
+            "dismiss_overlay" -> AgentAction.Browser(BrowserOperation.DISMISS_OVERLAY, args)
+            "extract_content" -> AgentAction.Browser(BrowserOperation.EXTRACT_CONTENT, args)
             "wait_for_idle" -> AgentAction.Browser(BrowserOperation.WAIT_FOR_IDLE, args)
 
             "list_launchable_apps" -> AgentAction.Device(DeviceCapability.LIST_LAUNCHABLE_APPS, args)

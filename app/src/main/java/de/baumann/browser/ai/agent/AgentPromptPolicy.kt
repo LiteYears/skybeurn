@@ -52,7 +52,8 @@ Interaction & precision rules:
         maxSteps: Int = 0,
         loopWarning: String? = null,
         planNotes: String = "",
-        visitedUrls: List<String> = emptyList()
+        visitedUrls: List<String> = emptyList(),
+        structuredState: de.baumann.browser.ai.model.StructuredTaskState? = null
     ): String {
         val sb = StringBuilder()
         sb.appendLine("USER GOAL: $goal")
@@ -61,7 +62,10 @@ Interaction & precision rules:
         } else {
             sb.appendLine("PROGRESS: action #$stepNumber (continuous mode)")
         }
-        if (planNotes.isNotBlank()) {
+        if (structuredState != null) {
+            sb.appendLine()
+            sb.appendLine(structuredState.toPromptBlock())
+        } else if (planNotes.isNotBlank()) {
             sb.appendLine("CURRENT PLAN / CONTEXT: ${planNotes.take(400)}")
         }
         if (visitedUrls.size > 1) {
@@ -75,7 +79,7 @@ Interaction & precision rules:
         }
         if (recentSteps.isNotEmpty()) {
             sb.appendLine("RECENT EXECUTION HISTORY (latest first shown bottom):")
-            recentSteps.takeLast(12).forEach { step ->
+            recentSteps.takeLast(10).forEach { step ->
                 val retryPart = if (step.retryAttempt > 0) " (retry ${step.retryAttempt})" else ""
                 sb.appendLine(
                     "- #${step.index} [${step.surface}] ${step.actionName}(${step.arguments})$retryPart -> " +
@@ -181,13 +185,30 @@ Interaction & precision rules:
         )
         addTool(
             "scroll",
-            "Scroll the page or a specific nested scrollable container smoothly with precision.",
+            "Scroll the page or a specific nested scrollable container smoothly with precision. Use heading or targetText to jump directly to a section.",
             JSONObject()
                 .put("direction", prop("string", "Scroll direction.", listOf("up", "down", "top", "bottom", "left", "right")))
                 .put("containerId", prop("integer", "Optional ID from [SCROLL-ID] to scroll a nested container/modal/carousel."))
                 .put("amount", prop("string", "Distance preset: small (35%), medium (68%), large (90%), page (85%).", listOf("small", "medium", "large", "page")))
-                .put("targetText", prop("string", "Optional visible text to scroll directly into view.")),
+                .put("targetText", prop("string", "Optional visible text to scroll directly into view."))
+                .put("heading", prop("string", "Optional heading text (h1-h6) to scroll directly into view and verify visible.")),
             listOf("direction")
+        )
+        addTool(
+            "dismiss_overlay",
+            "Intelligently inspect and dismiss an active modal, newsletter overlay, cookie banner, or popup using semantic controls, DOM inspection, unlabeled SVG icon detection, or Escape/outside click. Always prefer this over guessing coordinates.",
+            JSONObject()
+                .put("overlayId", prop("integer", "Optional ID from [OV-ID] in ACTIVE OVERLAYS."))
+                .put("strategy", prop("string", "Resolution strategy.", listOf("auto", "semantic", "dom", "svg", "visual", "escape", "outside")))
+                .put("elementId", prop("integer", "Optional close-control elementId inside the overlay."))
+                .put("selector", prop("string", "Optional CSS selector for the close button."))
+                .put("label", prop("string", "Optional close button label (e.g. 'Close', 'Reject all', 'No thanks')."))
+        )
+        addTool(
+            "extract_content",
+            "Extract underlying article or section text directly from the DOM while ignoring blocking modals, newsletter overlays, cookie banners, nav, and footer clutter.",
+            JSONObject()
+                .put("query", prop("string", "Optional section heading or topic keyword to extract (e.g. 'Specifications')."))
         )
         addTool(
             "ocr_screen",

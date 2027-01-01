@@ -66,6 +66,9 @@ class AgentTaskRunner(private val appContext: Context) {
     private val configStore = AgentConfigStore(appContext)
     private val checkpointStore = TaskCheckpointStore(File(appContext.filesDir, "skybrowser_agent_state.json"))
     private val domObserver = DomObserver()
+    private val stateSynchronizer = de.baumann.browser.ai.browser.BrowserStateSynchronizer()
+    private val overlayController = de.baumann.browser.ai.browser.OverlayController()
+    private val recoveryEngine = RecoveryEngine(overlayController)
     private val visionEngine = VisionEngine()
     private val ocrEngine = de.baumann.browser.ai.vision.VisionOcrEngine()
     private val verifier = ResultVerifier()
@@ -126,7 +129,8 @@ class AgentTaskRunner(private val appContext: Context) {
             ocrEngine = ocrEngine,
             cursorProvider = { cursorController },
             isCursorEnabled = { _uiState.value.config.showLiveCursor },
-            typingSpeedProvider = { _uiState.value.config.typingSpeed }
+            typingSpeedProvider = { _uiState.value.config.typingSpeed },
+            onStateInvalidated = { reason -> stateSynchronizer.invalidate(reason) }
         )
         val deviceExecutor = ShizukuDeviceAgent(appContext, shizukuConnection)
         router = HybridActionRouter(shizukuConnection, browserExecutor, deviceExecutor)
@@ -208,6 +212,8 @@ class AgentTaskRunner(private val appContext: Context) {
         stopCurrentJobOnly()
         pausedFlag = false
         approvedActionOnce = null
+        recoveryEngine.reset()
+        stateSynchronizer.invalidate(de.baumann.browser.ai.model.InvalidationReason.INITIAL)
         _uiState.update { it.copy(transientStatus = null, pendingApproval = null, streamingThought = "") }
 
         val task = AgentTask(
@@ -412,12 +418,10 @@ class AgentTaskRunner(private val appContext: Context) {
         activeJob = scope.launch {
             var task = initialTask
             var pendingForced: AgentAction.Device? = forcedAction
+            var pendingAutoRecovery: AgentAction.Browser? = null
             var consecutivePlanErrorCount = 0
-            var consecutiveNoToolCount = 0
             var nudgeWarning: String? = null
-            var cachedAfterSnap: DomSnapshot? = null
-            var lastOcrKey = ""
-            var cachedOcrRegions: List<de.baumann.browser.ai.model.OcrRegion> = emptyList()
+            var nextForceToolChoice = false
             val visitedUrls = mutableListOf<String>()
             val retryBackoffsMs = longArrayOf(900L, 1800L, 3000L)
 
@@ -432,34 +436,26 @@ class AgentTaskRunner(private val appContext: Context) {
                     updateNotification(task)
 
                     val stepIndex = task.steps.size + 1
-                    val nowMs = System.currentTimeMillis()
-                    // Reuse fresh post-action DOM snapshot instead of forcing a duplicate JS round-trip every turn.
-                    val rawSnap = cachedAfterSnap
-                        ?.takeIf { (nowMs - it.capturedAt) < 1200L }
-                        ?: domObserver.observe(activeBridge.activeWebView())
-                    cachedAfterSnap = null
-
                     val prevStep = task.steps.lastOrNull()
-                    val shouldRunOcr = config.enableOcrGrounding && (
-                        rawSnap.elements.size < 10 ||
-                        rawSnap.hasCanvas ||
-                        rawSnap.overlays.isNotEmpty() ||
-                        (prevStep != null && prevStep.verificationStatus != VerificationStatus.VERIFIED)
-                    )
-                    val ocrKey = "${rawSnap.url}|${rawSnap.scrollY / 80}|${rawSnap.overlays.size}"
-                    val beforeSnap = if (shouldRunOcr) {
-                        val regions = if (ocrKey == lastOcrKey && cachedOcrRegions.isNotEmpty()) {
-                            cachedOcrRegions
-                        } else {
-                            val scanned = ocrEngine.scanViewport(activeBridge.activeWebView())
-                            lastOcrKey = ocrKey
-                            cachedOcrRegions = scanned
-                            scanned
+                    // Always synchronize fresh state when invalidated or stale; never trust old DOM snapshot for current viewport.
+                    val syncedState = stateSynchronizer.refresh(
+                        webView = activeBridge.activeWebView(),
+                        tabBridge = activeBridge,
+                        domObserver = domObserver,
+                        force = false,
+                        ocrEngine = ocrEngine,
+                        allowOcr = config.enableOcrGrounding,
+                        ocrNeeded = { snap ->
+                            snap.elements.size < 10 ||
+                                snap.hasCanvas ||
+                                snap.overlayInfos.isNotEmpty() ||
+                                snap.overlays.isNotEmpty() ||
+                                (prevStep != null && prevStep.verificationStatus != VerificationStatus.VERIFIED)
                         }
-                        rawSnap.copy(ocrRegions = regions)
-                    } else {
-                        rawSnap
-                    }
+                    )
+                    val beforeSnap = syncedState.snapshot
+                    recoveryEngine.onStateObserved(beforeSnap)
+
                     if (beforeSnap.url.isNotBlank() && visitedUrls.lastOrNull() != beforeSnap.url) {
                         visitedUrls.add(beforeSnap.url)
                         while (visitedUrls.size > 10) visitedUrls.removeAt(0)
@@ -474,8 +470,15 @@ class AgentTaskRunner(private val appContext: Context) {
                         pendingForced = null
                         stepThought = "Executing user-approved device action."
                         consecutivePlanErrorCount = 0
-                        consecutiveNoToolCount = 0
+                        nextForceToolChoice = false
                         nudgeWarning = null
+                    } else if (pendingAutoRecovery != null) {
+                        plannedAction = pendingAutoRecovery
+                        pendingAutoRecovery = null
+                        stepThought = "Executing deterministic recovery action (${describeActionName(plannedAction)})."
+                        nextForceToolChoice = false
+                        nudgeWarning = null
+                        log("INFO", "Recovery", "[ACTION] Auto-recovery: ${describeActionName(plannedAction)}(${plannedAction.arguments})")
                     } else {
                         val screenshotUrl = if (config.enableVisionGrounding) {
                             visionEngine.captureAnnotatedScreenshot(
@@ -514,6 +517,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
 
+                        val structuredState = recoveryEngine.buildStructuredTaskState(task.goal, beforeSnap)
                         _uiState.update { it.copy(streamingThought = "") }
                         if (config.showLiveCursor) {
                             cursorController?.setStatusLabel("Thinking…")
@@ -529,11 +533,14 @@ class AgentTaskRunner(private val appContext: Context) {
                             loopWarning = loopWarning,
                             planNotes = task.planNotes,
                             visitedUrls = visitedUrls,
+                            structuredState = structuredState,
+                            forceToolChoice = nextForceToolChoice,
                             onStreamDelta = { delta ->
                                 _uiState.update { it.copy(streamingThought = it.streamingThought + delta) }
                             }
                         )
                         _uiState.update { it.copy(streamingThought = "") }
+                        nextForceToolChoice = false
 
                         if (turnResult.isFailure) {
                             val err = turnResult.exceptionOrNull()
@@ -573,7 +580,7 @@ class AgentTaskRunner(private val appContext: Context) {
                         stepThought = turn.thought
 
                         if (turn.isComplete) {
-                            consecutiveNoToolCount = 0
+                            recoveryEngine.onToolInvoked()
                             nudgeWarning = null
                             val summary = turn.completionSummary.ifBlank { "Task completed." }
                             val done = task.copy(
@@ -589,7 +596,7 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
                         if (turn.needsUserInput) {
-                            consecutiveNoToolCount = 0
+                            recoveryEngine.onToolInvoked()
                             nudgeWarning = null
                             val paused = task.copy(status = TaskStatus.PAUSED, updatedAt = System.currentTimeMillis())
                             updateTask(paused)
@@ -602,45 +609,77 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
                         if (turn.needsToolNudge || turn.action == null) {
-                            if (consecutiveNoToolCount < 3 && !pausedFlag) {
-                                consecutiveNoToolCount++
-                                nudgeWarning = "IMPORTANT: Your previous response contained text without a tool call. " +
-                                    "You MUST call a single tool now to continue toward the goal, " +
-                                    "or call `complete_task` only if the user's goal is 100% finished, " +
-                                    "or call `ask_user` if you truly need input."
-                                val nudgeLabel = "Nudging model ($consecutiveNoToolCount/3)…"
+                            val stall = recoveryEngine.onNoToolResponse(turn.thought, beforeSnap, task.goal)
+                            if (stall.traceLine.isNotBlank()) log("WARN", "StallGuard", stall.traceLine)
+                            if (stall.autoAction != null && !pausedFlag) {
+                                nudgeWarning = stall.guidance
+                                plannedAction = stall.autoAction
+                                stepThought = "Auto-recovery from tool-free stall: ${stall.guidance}"
+                            } else if (!stall.shouldPauseAsBlocked && !pausedFlag) {
+                                nudgeWarning = stall.guidance
+                                nextForceToolChoice = stall.forceToolChoice
+                                val nudgeLabel = "Recovering stalled turn…"
                                 _uiState.update { it.copy(transientStatus = nudgeLabel) }
                                 if (config.showLiveCursor) {
                                     cursorController?.setStatusLabel(nudgeLabel)
                                 }
-                                log("WARN", "AI", "Model returned text without tool call ($consecutiveNoToolCount/3); nudging")
-                                delay(450L)
+                                delay(350L)
                                 continue
-                            }
-                            _uiState.update { it.copy(transientStatus = null) }
-                            val paused = task.copy(
-                                status = TaskStatus.PAUSED,
-                                lastError = "Model returned text without calling a tool 3 times in a row.",
-                                updatedAt = System.currentTimeMillis()
-                            )
-                            updateTask(paused)
-                            val fallbackMsg = turn.thought.takeIf { it.isNotBlank() }?.let { "Model reply: $it\n\n" }.orEmpty()
-                            addMessage(
-                                ChatMessage(
-                                    role = MessageRole.SYSTEM,
-                                    text = "${fallbackMsg}Paused: the model replied without invoking a tool 3 times. Tap Resume to retry."
+                            } else {
+                                _uiState.update { it.copy(transientStatus = null) }
+                                val paused = task.copy(
+                                    status = TaskStatus.PAUSED,
+                                    lastError = stall.blockerMessage,
+                                    updatedAt = System.currentTimeMillis()
                                 )
-                            )
-                            if (config.showLiveCursor) {
-                                cursorController?.setStatusLabel("Paused")
+                                updateTask(paused)
+                                val fallbackMsg = turn.thought.takeIf { it.isNotBlank() }?.let { "Model reply: $it\n\n" }.orEmpty()
+                                addMessage(
+                                    ChatMessage(
+                                        role = MessageRole.SYSTEM,
+                                        text = "${fallbackMsg}${stall.blockerMessage} Tap Resume to retry."
+                                    )
+                                )
+                                if (config.showLiveCursor) {
+                                    cursorController?.setStatusLabel("Blocked")
+                                }
+                                updateNotification(paused, actionLabel = "Paused: execution stalled")
+                                return@launch
                             }
-                            updateNotification(paused, actionLabel = "Paused: waiting for Resume")
-                            return@launch
+                        } else {
+                            recoveryEngine.onToolInvoked()
+                            nudgeWarning = null
+                            // Deduplicate identical failed actions on an unchanged browser state.
+                            if (recoveryEngine.isDuplicateFailedAction(turn.action, beforeSnap)) {
+                                val primary = overlayController.primaryBlockingOverlay(beforeSnap)
+                                if (primary != null) {
+                                    val plan = overlayController.planResolution(
+                                        snapshot = beforeSnap,
+                                        testedStrategies = recoveryEngine.testedStrategiesFor(beforeSnap),
+                                        targetOverlayId = primary.id,
+                                        requestedGoal = task.goal
+                                    )
+                                    plan.traceLines.forEach { recoveryEngine.addTrace(it) }
+                                    if (plan.action != null) {
+                                        plannedAction = plan.action
+                                        stepThought = "Deduplicated failed action; escalating to ${plan.strategy.label}."
+                                        log("WARN", "Recovery", "Dedup blocked repeated ${describeActionName(turn.action)}; escalating to ${plan.strategy.name}")
+                                    } else {
+                                        nudgeWarning = plan.explanation
+                                        nextForceToolChoice = true
+                                        continue
+                                    }
+                                } else {
+                                    nudgeWarning = "BLOCKED REPEAT: `${describeActionName(turn.action)}` already failed on this exact unchanged state. Choose a DIFFERENT strategy or tool."
+                                    nextForceToolChoice = true
+                                    log("WARN", "Recovery", "Dedup blocked repeated failed action ${describeActionName(turn.action)}")
+                                    delay(200L)
+                                    continue
+                                }
+                            } else {
+                                plannedAction = turn.action
+                            }
                         }
-
-                        consecutiveNoToolCount = 0
-                        nudgeWarning = null
-                        plannedAction = turn.action
                     }
 
                     if (pausedFlag) break
@@ -688,14 +727,52 @@ class AgentTaskRunner(private val appContext: Context) {
                             return@launch
                         }
 
-                        afterSnap = domObserver.observe(activeBridge.activeWebView())
+                        // Mandatory post-action state refresh and verification
+                        val postState = stateSynchronizer.refresh(
+                            webView = activeBridge.activeWebView(),
+                            tabBridge = activeBridge,
+                            domObserver = domObserver,
+                            force = true
+                        )
+                        afterSnap = postState.snapshot
                         verification = verifier.verify(plannedAction, finalResult, beforeSnap, afterSnap)
-                        if (verification.passed || !verification.retryable || attempt >= task.maxRetriesPerStep || pausedFlag) {
-                            break
-                        }
+
+                        val canRetrySame = !verification.passed &&
+                            verification.retryable &&
+                            verification.failureCause !in setOf(
+                                de.baumann.browser.ai.model.FailureCause.OVERLAY_BLOCKING,
+                                de.baumann.browser.ai.model.FailureCause.OVERLAY_NOT_DISMISSED,
+                                de.baumann.browser.ai.model.FailureCause.NO_DOM_CHANGE,
+                                de.baumann.browser.ai.model.FailureCause.VALIDATION_ERROR,
+                                de.baumann.browser.ai.model.FailureCause.POLICY_REJECTED
+                            ) &&
+                            attempt < task.maxRetriesPerStep &&
+                            !pausedFlag
+                        if (!canRetrySame) break
+
                         attempt++
                         log("WARN", "Verify", "Step #$stepIndex retry $attempt/${task.maxRetriesPerStep}: ${verification.actual}")
-                        delay(450L)
+                        delay(420L)
+                    }
+
+                    // Run intelligent recovery engine over the verified observe -> act -> verify record
+                    val recovery = recoveryEngine.evaluateAndRecord(
+                        action = plannedAction,
+                        objective = task.goal,
+                        result = finalResult,
+                        before = beforeSnap,
+                        after = afterSnap,
+                        verification = verification
+                    )
+                    recovery.traceLines.forEach { line ->
+                        recoveryEngine.addTrace(line)
+                        log(if (verification.passed) "INFO" else "WARN", "Recovery", line)
+                    }
+                    if (!verification.passed) {
+                        nudgeWarning = recovery.guidance.ifBlank { null }
+                        if (recovery.autoRecoveryAction != null && pendingAutoRecovery == null) {
+                            pendingAutoRecovery = recovery.autoRecoveryAction
+                        }
                     }
 
                     val durationMs = System.currentTimeMillis() - startedMs
@@ -742,7 +819,6 @@ class AgentTaskRunner(private val appContext: Context) {
                         planNotes = updatedPlan,
                         updatedAt = System.currentTimeMillis()
                     )
-                    cachedAfterSnap = afterSnap
                     updateTask(task)
                     addMessage(
                         ChatMessage(
@@ -756,6 +832,24 @@ class AgentTaskRunner(private val appContext: Context) {
                         step.surface.name,
                         "#${step.index} ${step.actionName} -> $resultSummary [${verification.status}]"
                     )
+
+                    if (recovery.shouldPauseAsBlocked && !pausedFlag) {
+                        val blocked = task.copy(
+                            status = TaskStatus.PAUSED,
+                            lastError = recovery.guidance.ifBlank { "Blocked after exhausting recovery strategies." },
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        updateTask(blocked)
+                        addMessage(
+                            ChatMessage(
+                                role = MessageRole.SYSTEM,
+                                text = "Paused: ${blocked.lastError}"
+                            )
+                        )
+                        if (config.showLiveCursor) cursorController?.setStatusLabel("Blocked")
+                        updateNotification(blocked, actionLabel = "Blocked — needs help")
+                        return@launch
+                    }
 
                     if (pausedFlag) break
                     delay(60L)
@@ -875,7 +969,9 @@ class AgentTaskRunner(private val appContext: Context) {
             lastTwo[0].arguments == lastTwo[1].arguments
         ) {
             val hint = when (lastTwo[1].actionName) {
-                "CLICK_ELEMENT" -> "Try `click_at(x, y)`, dismiss any active overlay with `press_key(key=\"Escape\")`, or scroll the container first."
+                "CLICK_ELEMENT" -> "STOP repeating that click. Use `dismiss_overlay` if a modal blocks it, `scroll(heading=...)` to reveal it, or `extract_content` to read underlying DOM text."
+                "CLICK_AT" -> "STOP guessing coordinates. Use `dismiss_overlay`, `ocr_screen`, or `extract_content`."
+                "PRESS_KEY" -> "Key press did not resolve the blocker. Switch to `dismiss_overlay` or `extract_content`."
                 "FILL_FIELD" -> "Check `FORM VALIDATION MESSAGES` or try a different field/selector."
                 else -> "Try a different element, URL, strategy, or call `ask_user`."
             }

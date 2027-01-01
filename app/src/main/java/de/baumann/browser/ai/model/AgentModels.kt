@@ -216,6 +216,118 @@ data class OcrRegion(
     val bottom: Float = 0f
 )
 
+enum class OverlayKind {
+    DIALOG,
+    NEWSLETTER,
+    COOKIE_CONSENT,
+    PROMOTIONAL,
+    PAYWALL,
+    BACKDROP,
+    FIXED_BANNER,
+    STICKY_HEADER,
+    UNKNOWN
+}
+
+enum class FailureCause {
+    NONE,
+    STALE_ELEMENT,
+    OVERLAY_BLOCKING,
+    OVERLAY_NOT_DISMISSED,
+    LOADING_OR_TRANSITION,
+    NAVIGATION_CHANGED,
+    WRONG_TARGET_OR_COORDS,
+    NO_DOM_CHANGE,
+    SCROLL_STUCK,
+    VALIDATION_ERROR,
+    EXECUTION_STALLED,
+    POLICY_REJECTED,
+    ELEMENT_NOT_FOUND
+}
+
+enum class EscalationStrategy(val rank: Int, val label: String) {
+    ACCESSIBLE_ROLE_LOOKUP(1, "Accessible role/name lookup"),
+    DOM_OVERLAY_INSPECTION(2, "DOM inspection of overlay"),
+    UNLABELED_SVG_INSPECTION(3, "Inspect unlabeled controls and SVGs"),
+    VISUAL_TARGETING(4, "Screenshot/OCR visual targeting"),
+    KEYBOARD_OR_OUTSIDE_CLICK(5, "Keyboard dismissal / outside interaction"),
+    DIRECT_DOM_EXTRACTION(6, "Extract underlying content directly from DOM"),
+    ALTERNATIVE_SOURCE(7, "Navigate to an alternative source")
+}
+
+enum class RecoveryState {
+    NORMAL,
+    DIAGNOSING,
+    REFRESHING_STATE,
+    ESCALATING_STRATEGY,
+    BACKOFF,
+    BLOCKED
+}
+
+enum class InvalidationReason {
+    INITIAL,
+    NAVIGATION,
+    SCROLL,
+    CLICK,
+    INPUT,
+    KEY_PRESS,
+    MODAL_TRANSITION,
+    TAB_SWITCH,
+    LAYOUT_SHIFT,
+    STALE_TIMEOUT,
+    RECOVERY_REFRESH
+}
+
+data class OverlayControl(
+    val label: String,
+    val tag: String,
+    val role: String = "",
+    val selector: String = "",
+    val elementId: Int = -1,
+    val matchKind: String = "semantic", // semantic, attribute, svg_icon, text_fallback
+    val confidence: Float = 0.5f,
+    val isUnlabeledSvg: Boolean = false,
+    val normX: Float = 0f,
+    val normY: Float = 0f,
+    val inCorner: Boolean = false
+)
+
+data class OverlayInfo(
+    val id: Int,
+    val kind: OverlayKind = OverlayKind.UNKNOWN,
+    val containerSelector: String = "",
+    val textPreview: String = "",
+    val zIndex: Int = 0,
+    val position: String = "",
+    val viewportCoverage: Float = 0f,
+    val blocksCenter: Boolean = false,
+    val isBackdrop: Boolean = false,
+    val dismissControls: List<OverlayControl> = emptyList(),
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 0f,
+    val bottom: Float = 0f
+) {
+    val bestControl: OverlayControl?
+        get() = dismissControls.maxByOrNull { it.confidence }
+
+    val dismissible: Boolean
+        get() = dismissControls.isNotEmpty() || (!isBackdrop && kind != OverlayKind.PAYWALL)
+
+    val fingerprint: String
+        get() = "${kind.name}|${containerSelector.take(40)}|${textPreview.lowercase().replace(Regex("\\s+"), " ").take(48)}"
+}
+
+data class HeadingNode(
+    val level: Int,
+    val text: String,
+    val selector: String = "",
+    val top: Float = 0f,
+    val inViewport: Boolean = false
+) {
+    val label: String
+        get() = "H$level: $text"
+}
+
 data class DomSnapshot(
     val url: String = "",
     val title: String = "",
@@ -233,13 +345,44 @@ data class DomSnapshot(
     val ocrRegions: List<OcrRegion> = emptyList(),
     val scrollContainers: List<ScrollContainer> = emptyList(),
     val validationErrors: List<String> = emptyList(),
-    val capturedAt: Long = System.currentTimeMillis()
+    val capturedAt: Long = System.currentTimeMillis(),
+    val revision: Long = 0L,
+    val docWidth: Int = 0,
+    val docHeight: Int = 0,
+    val maxScrollX: Int = 0,
+    val readyState: String = "",
+    val activeTabIndex: Int = 0,
+    val tabCount: Int = 1,
+    val overlayInfos: List<OverlayInfo> = emptyList(),
+    val headingNodes: List<HeadingNode> = emptyList(),
+    val stale: Boolean = false,
+    val invalidationReason: String = ""
 ) {
     val isBlank: Boolean
         get() = url.isBlank() || url == "about:blank"
 
     val scrollPercent: Int
         get() = if (maxScrollY <= 0) 100 else ((scrollY.toFloat() / maxScrollY.toFloat()) * 100f).toInt().coerceIn(0, 100)
+
+    val blockingOverlays: List<OverlayInfo>
+        get() = overlayInfos.filter {
+            it.blocksCenter || it.viewportCoverage >= 0.35f ||
+                it.kind in setOf(OverlayKind.DIALOG, OverlayKind.NEWSLETTER, OverlayKind.PAYWALL, OverlayKind.PROMOTIONAL, OverlayKind.COOKIE_CONSENT)
+        }
+
+    val overlayFingerprint: String
+        get() = if (overlayInfos.isNotEmpty()) {
+            overlayInfos.sortedBy { it.fingerprint }.joinToString(";") { it.fingerprint }
+        } else {
+            overlays.sorted().joinToString(";") { it.take(48) }
+        }
+
+    val contentFingerprint: String
+        get() {
+            val textKey = visibleText.replace(Regex("\\s+"), " ").trim().take(240).hashCode()
+            val elemKey = elements.take(30).joinToString(",") { "${it.tag}:${it.label.take(16)}:${it.stateFlags}" }.hashCode()
+            return "$url|$scrollY/$maxScrollY|ov=$overlayFingerprint|t=$textKey|e=$elemKey"
+        }
 
     fun toPromptSummary(maxTextChars: Int = 2600, maxElements: Int = 90): String {
         val sb = StringBuilder()
@@ -249,9 +392,13 @@ data class DomSnapshot(
             scrollY >= maxScrollY - 10 -> "AT BOTTOM (100%)"
             else -> "$scrollPercent%"
         }
-        sb.appendLine("URL: $url")
+        val revPart = if (revision > 0L) " [rev=$revision${if (stale) " STALE" else " FRESH"}]" else ""
+        val readyPart = if (readyState.isNotBlank()) " ready=$readyState" else ""
+        val tabPart = if (tabCount > 1) " tab=${activeTabIndex + 1}/$tabCount" else ""
+        sb.appendLine("URL: $url$revPart$tabPart$readyPart")
         sb.appendLine("Title: $title")
-        sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY [$scrollHint] (viewport=${viewportWidth}x${viewportHeight})")
+        val docPart = if (docHeight > 0 || docWidth > 0) " doc=${docWidth}x${docHeight}" else ""
+        sb.appendLine("Scroll: y=$scrollY / max=$maxScrollY [$scrollHint] (viewport=${viewportWidth}x${viewportHeight}$docPart)")
         val nestedScrollers = scrollContainers.filter { !it.isWindow }
         if (nestedScrollers.isNotEmpty()) {
             sb.appendLine("Scrollable containers (use scroll containerId=ID for nested regions):")
@@ -263,7 +410,20 @@ data class DomSnapshot(
                 sb.appendLine("  [SCROLL-${sc.id}]${dlg} axis=${sc.axis} $pos ${sc.label}")
             }
         }
-        if (overlays.isNotEmpty()) {
+        if (overlayInfos.isNotEmpty()) {
+            sb.appendLine("ACTIVE OVERLAYS / MODALS (prefer dismiss_overlay or extract_content instead of guessing coordinates):")
+            overlayInfos.take(5).forEach { ov ->
+                val cov = (ov.viewportCoverage * 100f).toInt().coerceIn(0, 100)
+                val blk = if (ov.blocksCenter) " BLOCKS_CENTER" else ""
+                val bd = if (ov.isBackdrop) " BACKDROP" else ""
+                val best = ov.bestControl?.let { ctrl ->
+                    val svgTag = if (ctrl.isUnlabeledSvg) " [SVG-ICON]" else ""
+                    val idTag = if (ctrl.elementId > 0) " id=${ctrl.elementId}" else ""
+                    " -> control: '${ctrl.label}'$idTag$svgTag (${ctrl.matchKind})"
+                } ?: " -> no direct close control found"
+                sb.appendLine("  ! [OV-${ov.id}] ${ov.kind} cov=$cov% z=${ov.zIndex}$blk$bd ${ov.textPreview.take(70)}$best")
+            }
+        } else if (overlays.isNotEmpty()) {
             sb.appendLine("ACTIVE OVERLAYS / MODALS (dismiss first if blocking):")
             overlays.take(5).forEach { sb.appendLine("  ! $it") }
         }
@@ -271,7 +431,13 @@ data class DomSnapshot(
             sb.appendLine("FORM VALIDATION MESSAGES:")
             validationErrors.take(5).forEach { sb.appendLine("  * $it") }
         }
-        if (headings.isNotEmpty()) {
+        if (headingNodes.isNotEmpty()) {
+            val hList = headingNodes.take(12).joinToString(" | ") { h ->
+                val vis = if (h.inViewport) "*" else ""
+                "${h.label}$vis"
+            }
+            sb.appendLine("Page structure (headings, *=in viewport): $hList")
+        } else if (headings.isNotEmpty()) {
             sb.appendLine("Page structure (headings): ${headings.take(10).joinToString(" | ")}")
         }
         if (hasCanvas) {
@@ -322,7 +488,12 @@ data class VerificationResult(
     val expected: String,
     val actual: String,
     val confidence: Float,
-    val retryable: Boolean = false
+    val retryable: Boolean = false,
+    val failureCause: FailureCause = FailureCause.NONE,
+    val stateChanged: Boolean = false,
+    val overlayRemoved: Boolean = false,
+    val contentExpanded: Boolean = false,
+    val targetVisible: Boolean = false
 ) {
     val status: VerificationStatus
         get() = when {
@@ -330,6 +501,54 @@ data class VerificationResult(
             passed -> VerificationStatus.UNVERIFIED
             else -> VerificationStatus.FAILED
         }
+}
+
+data class VerifiedActionRecord(
+    val objective: String,
+    val selectedTarget: String,
+    val preStateRevision: Long,
+    val preStateSummary: String,
+    val executedAction: String,
+    val postStateRevision: Long,
+    val postStateSummary: String,
+    val verification: VerificationResult
+)
+
+data class StructuredTaskState(
+    val currentObjective: String,
+    val completedActions: List<String> = emptyList(),
+    val failedActions: List<String> = emptyList(),
+    val testedStrategies: List<String> = emptyList(),
+    val currentBlockers: List<String> = emptyList(),
+    val availableRecoveryStrategies: List<EscalationStrategy> = emptyList(),
+    val lastVerifiedState: String = "",
+    val traceLines: List<String> = emptyList(),
+    val recoveryState: RecoveryState = RecoveryState.NORMAL
+) {
+    fun toPromptBlock(): String {
+        val sb = StringBuilder()
+        sb.appendLine("STRUCTURED TASK STATE [${recoveryState.name}]:")
+        sb.appendLine("  Objective: $currentObjective")
+        if (lastVerifiedState.isNotBlank()) {
+            sb.appendLine("  Last verified state: $lastVerifiedState")
+        }
+        if (currentBlockers.isNotEmpty()) {
+            sb.appendLine("  Current blockers: ${currentBlockers.joinToString("; ")}")
+        }
+        if (testedStrategies.isNotEmpty()) {
+            sb.appendLine("  Already tested on this state (DO NOT repeat): ${testedStrategies.joinToString(", ")}")
+        }
+        if (availableRecoveryStrategies.isNotEmpty()) {
+            sb.appendLine("  Available recovery strategies: ${availableRecoveryStrategies.joinToString(" -> ") { "${it.rank}:${it.name}" }}")
+        }
+        if (completedActions.isNotEmpty()) {
+            sb.appendLine("  Completed: ${completedActions.takeLast(5).joinToString(" | ")}")
+        }
+        if (failedActions.isNotEmpty()) {
+            sb.appendLine("  Failed (avoid repeating): ${failedActions.takeLast(5).joinToString(" | ")}")
+        }
+        return sb.toString().trim()
+    }
 }
 
 data class PlannedTurn(

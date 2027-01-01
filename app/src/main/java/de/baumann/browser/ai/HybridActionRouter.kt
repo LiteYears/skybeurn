@@ -79,6 +79,8 @@ enum class BrowserOperation {
     LIST_TABS,
     CAPTURE_SCREENSHOT,
     OCR_SCREEN,
+    DISMISS_OVERLAY,
+    EXTRACT_CONTENT,
     WAIT_FOR_IDLE
 }
 
@@ -246,6 +248,19 @@ object ActionArgumentValidator {
                     "tab index must be a non-negative integer"
                 } else null
             }
+            BrowserOperation.DISMISS_OVERLAY -> {
+                val idStr = action.arguments["overlayId"]
+                val stratStr = action.arguments["strategy"]
+                val allowedStrategies = setOf("auto", "semantic", "dom", "svg", "visual", "escape", "outside")
+                when {
+                    idStr != null && (idStr.toIntOrNull() == null || idStr.toInt() < 0) ->
+                        "overlayId must be a non-negative integer"
+                    stratStr != null && stratStr.lowercase() !in allowedStrategies ->
+                        "strategy must be one of: ${allowedStrategies.joinToString(", ")}"
+                    else -> null
+                }
+            }
+            BrowserOperation.EXTRACT_CONTENT -> null
             BrowserOperation.WAIT_FOR_IDLE -> {
                 val ms = action.arguments["ms"]?.toLongOrNull() ?: 800L
                 if (ms < 0L || ms > 10_000L) "wait ms must be between 0 and 10000" else null
